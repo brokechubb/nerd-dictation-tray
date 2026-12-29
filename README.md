@@ -1,0 +1,163 @@
+# nerd-dictation-tray
+
+An X11 system-tray launcher for [nerd-dictation](https://github.com/ideasman42/nerd-dictation) with hold-to-talk dictation.
+
+Hold a global hotkey to dictate, release it to finish. The tray keeps the accurate Vosk model warm in memory so dictation starts immediately instead of reloading the model on every key press.
+
+## Features
+
+- **Hold-to-talk hotkey:** press and hold to record, release to finish.
+- **Key capture dialog:** set the hold key by pressing it, including combinations such as `<Super>d` or `<Ctrl><Alt>Delete`.
+- **Warm model engine:** keeps `nerd-dictation begin --suspend-on-start` running and uses `resume`/`suspend` signals directly.
+- **Optimized defaults:** 16 kHz audio matching the Vosk model, responsive `--idle-time`, and automatic best-model detection.
+- **Custom icons:** a speech-bubble waveform icon set that follows the panel icon style:
+  - blue waveform while the model is loading
+  - white cut-out waveform when ready
+  - red waveform while recording
+  - muted pause icon when disabled or auto-paused
+- **Tray enable/disable:** manually enable or disable dictation from the right-click menu.
+- **Auto-pause:** automatically disable dictation while configured apps or fullscreen windows are active.
+  - Choose auto-pause apps from a checklist of currently open application windows.
+  - Advanced case-insensitive regex patterns and `!` exclusions are supported.
+  - Sensible defaults for Wine/Proton, WoW, Battle.net, Steam games, and gamescope.
+- **Status window:** Markdown-formatted status with color-coded state, engine info, and commands.
+- **Configurable commands:** customize the start, resume, and end/suspend commands.
+- **No external icon assets:** icons are rendered in code at multiple sizes.
+
+## Requirements
+
+- Linux with an **X11** session (XInput2 is required; native Wayland is not supported).
+- Python 3.9 or newer.
+- [PyQt6](https://pypi.org/project/PyQt6/)
+- System libraries: `libX11`, `libXi`
+- [nerd-dictation](https://github.com/ideasman42/nerd-dictation) in `PATH` (or at `~/bin/nerd-dictation`) with the `vosk` Python package installed.
+- A Vosk model, normally at `~/.config/nerd-dictation/model` or under `/usr/share/vosk-models/`.
+- Audio recording for nerd-dictation: `parec` (PipeWire/PulseAudio) by default.
+- Input simulation for nerd-dictation: typically `xdotool`.
+
+Example on Arch Linux:
+
+```sh
+sudo pacman -S python-pyqt6 libx11 libxi pipewire-pulse xdotool
+# Install nerd-dictation and vosk separately, then place/download a Vosk model.
+```
+
+## Installation
+
+From a clone of this repository:
+
+```sh
+# Recommended: isolated CLI install
+pipx install .
+
+# Or install into the current Python environment
+python3 -m pip install --user .
+```
+
+This installs the `nerd-dictation-tray` command.
+
+You can also run directly from the checkout without installing:
+
+```sh
+python3 -m nerd_dictation_tray
+```
+
+## Usage
+
+1. Start `nerd-dictation-tray`.
+2. Right-click the tray icon.
+3. Choose **Set hold key…** and press the key or key combination to use.
+4. Wait for the blue loading waveform to return to the idle icon (the model is loaded once).
+5. Hold the key, speak, and release it.
+
+The hotkey is monitored passively via XInput2 raw events, so the key event still reaches the focused application. Prefer an uncommon hold key such as `F9`, `Pause`, or `<Shift>F1` to avoid triggering application shortcuts.
+
+### Tray menu
+
+- **Enabled** — manually enable or disable dictation.
+- **Auto-pause for listed apps** — enable/disable app-based auto-pause.
+- **Auto-pause fullscreen windows** — pause when the active window is fullscreen.
+- **Configure auto-pause apps…** — choose from a checklist of currently open applications.
+- **Edit auto-pause patterns…** — advanced regex pattern editor; prefix a line with `!` to exclude an app.
+- **Set hold key…** — capture a key or key combination.
+- **Set begin command…** — command used to preload/start nerd-dictation. Keep `--suspend-on-start` for warm mode; without it the app falls back to direct begin/end mode.
+- **Set resume command…** — command used to resume the warm engine.
+- **Set end command…** — command used to suspend/end dictation.
+- **Reset to recommended settings** — restore the recommended nerd-dictation commands.
+- **Status** — Markdown-formatted status dialog.
+- **Quit** — exit the tray.
+
+Left-clicking the tray icon does nothing; use right-click for the menu.
+
+## Configuration
+
+Configuration is stored at:
+
+```text
+~/.config/nerd-dictation-tray/config.json
+```
+
+A config from the older `dictation-tray` name is migrated automatically.
+
+Example:
+
+```json
+{
+  "hold_key": "<Shift>F1",
+  "enabled": true,
+  "auto_pause": true,
+  "auto_pause_fullscreen": true,
+  "auto_pause_apps": [
+    "(?<![a-z0-9_.])(?:wine(?:64)?(?:-preloader)?|wineserver)(?![a-z0-9_.])",
+    "(?<![a-z0-9_.])(?:proton(?:[-_][a-z0-9.]+)?|pressure-vessel|gamescope|steam_app_\\d+)(?![a-z0-9_.])",
+    "(?<![a-z0-9_.])(?:wow(?:\\.exe|classic|t)?|world[ _-]?of[ _-]?warcraft|battle\\.?net(?:\\.exe)?)(?![a-z0-9_.])"
+  ],
+  "begin_cmd": "nerd-dictation begin --suspend-on-start --verbose 1 --sample-rate 16000 --idle-time 0.05 --full-sentence --vosk-model-dir ~/.config/nerd-dictation/model",
+  "resume_cmd": "nerd-dictation resume",
+  "end_cmd": "nerd-dictation suspend"
+}
+```
+
+### Auto-pause matching
+
+Each `auto_pause_apps` entry is a case-insensitive regular expression matched against:
+
+- window title
+- `WM_CLASS`
+- process name, executable path, and command line (including ancestors)
+
+Prefix an entry with `!` to exclude matching apps. For example:
+
+```json
+"auto_pause_apps": [
+  "firefox",
+  "steam_app_\\d+",
+  "!^firefox$"
+]
+```
+
+The open-application checklist stores exact patterns for selected apps and adds exclusions when unchecking an app already covered by a broad pattern.
+
+### Python / Vosk environment
+
+`nerd-dictation` is a Python script that imports `vosk`. Its shebang (`#!/usr/bin/env python3`) may point at a Python that does not have `vosk` installed. On startup the tray searches `python3`, `python`, and pyenv interpreters for one that can import `vosk`, and uses that interpreter with the nerd-dictation script. If you use a custom Python environment, set the begin command accordingly.
+
+## Autostart
+
+A desktop entry is provided in `contrib/nerd-dictation-tray.desktop`.
+
+```sh
+mkdir -p ~/.config/autostart
+cp contrib/nerd-dictation-tray.desktop ~/.config/autostart/
+```
+
+## Development
+
+```sh
+python3 -m py_compile nerd_dictation_tray/app.py
+python3 -m nerd_dictation_tray
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).

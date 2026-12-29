@@ -1,0 +1,2750 @@
+#!/usr/bin/env python3
+# nerd-dictation-tray — hold-key dictation launcher for nerd-dictation
+#
+# X11 system-tray app (PyQt6). XInput2 raw key events (via libXi/libX11) detect
+# both press and release of a held hotkey without grabbing the keyboard, so
+# text typed by nerd-dictation reaches the focused window during dictation.
+# The hold key can be recorded by pressing it in the tray menu dialog.
+#
+# Hold the key    ->  nerd-dictation resume   (warm model kept loaded)
+# Release the key ->  nerd-dictation suspend
+# Custom commands without --suspend-on-start fall back to direct begin/end.
+# Dictation can be disabled from the tray and auto-pauses for games,
+# Wine/Proton apps and fullscreen windows.
+#
+# Depends on: PyQt6, libXi, libX11 (standard on X11 systems)
+# No external icon file needed — a small icon is generated in code.
+
+import ctypes
+import ctypes.util
+import html
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+from PyQt6.QtCore import QObject, QProcess, QRectF, QSocketNotifier, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPixmap
+from PyQt6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QDialogButtonBox,
+    QInputDialog,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QMenu,
+    QPlainTextEdit,
+    QSystemTrayIcon,
+    QVBoxLayout,
+)
+
+APP_NAME = "nerd-dictation-tray"
+_CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")
+CONFIG_PATH = Path(_CONFIG_HOME) / APP_NAME / "config.json"
+LEGACY_CONFIG_PATH = Path(_CONFIG_HOME) / "dictation-tray" / "config.json"
+NERD_DICTATION_CONFIG_DIR = Path(_CONFIG_HOME) / "nerd-dictation"
+
+LEGACY_DEFAULT_BEGIN_CMD = "nerd-dictation begin"
+LEGACY_DEFAULT_END_CMD = "nerd-dictation end"
+
+
+# ---------------------------------------------------------------------------
+# nerd-dictation model / recommended settings
+# ---------------------------------------------------------------------------
+
+def detect_model_dir():
+    """Pick the best locally available Vosk model (largest/accurate model).
+
+    The default nerd-dictation model directory is preferred when present,
+    otherwise fall back to the best model under /usr/share/vosk-models.
+    """
+    default_dir = NERD_DICTATION_CONFIG_DIR / "model"
+    if (default_dir / "conf" / "mfcc.conf").exists() or (default_dir / "am" / "final.mdl").exists():
+        return default_dir
+
+    usr_share = Path("/usr/share/vosk-models")
+    candidates = []
+    try:
+        if usr_share.is_dir():
+            candidates = sorted(p for p in usr_share.iterdir() if p.is_dir())
+    except OSError:
+        candidates = []
+
+    best_dir = None
+    best_size = -1
+    for candidate in candidates:
+        if not (
+            (candidate / "conf" / "mfcc.conf").exists()
+            or (candidate / "am" / "final.mdl").exists()
+        ):
+            continue
+        size = 0
+        for path in (
+            candidate / "am" / "final.mdl",
+            candidate / "graph" / "HCLG.fst",
+            candidate / "graph" / "Gr.fst",
+        ):
+            try:
+                size += path.stat().st_size
+            except OSError:
+                pass
+        if size > best_size:
+            best_size = size
+            best_dir = candidate
+    return best_dir
+
+
+def detect_model_sample_rate(model_dir):
+    if model_dir is not None:
+        try:
+            text = (model_dir / "conf" / "mfcc.conf").read_text()
+        except OSError:
+            text = ""
+        match = re.search(r"--sample-frequency=(\d+)", text)
+        if match:
+            rate = int(match.group(1))
+            if 8000 <= rate <= 48000:
+                return rate
+    return 16000
+
+
+def _python_has_vosk(python):
+    try:
+        result = subprocess.run(
+            [python, "-c", "import vosk"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        )
+    except Exception:
+        return False
+    return result.returncode == 0
+
+
+def _find_nerd_dictation_launcher():
+    """Return a shell command prefix that runs nerd-dictation with vosk available."""
+    script = shutil.which("nerd-dictation")
+    if not script:
+        home_script = Path.home() / "bin" / "nerd-dictation"
+        if home_script.exists():
+            script = str(home_script)
+    if script:
+        candidates = []
+        for candidate in (shutil.which("python3"), shutil.which("python"), sys.executable):
+            if candidate and candidate not in candidates:
+                candidates.append(candidate)
+        # nerd-dictation's `#!/usr/bin/env python3` may point at a Python without
+        # vosk installed. Check pyenv versions as well and pick one that has it.
+        pyenv_versions = Path.home() / ".pyenv" / "versions"
+        try:
+            if pyenv_versions.is_dir():
+                for version_dir in sorted(pyenv_versions.iterdir(), reverse=True):
+                    for name in ("python", "python3"):
+                        candidate = version_dir / "bin" / name
+                        if candidate.exists():
+                            candidate = str(candidate)
+                            if candidate not in candidates:
+                                candidates.append(candidate)
+                            break
+        except OSError:
+            pass
+        for candidate in candidates:
+            if _python_has_vosk(candidate):
+                return f"{shlex.quote(candidate)} {shlex.quote(script)}"
+        return shlex.quote(script)
+    return "nerd-dictation"
+
+
+_NERD_LAUNCHER = _find_nerd_dictation_launcher()
+
+
+def nerd_dictation_command(action):
+    return f"{_NERD_LAUNCHER} {action}"
+
+
+def recommended_begin_cmd():
+    # The bundled English Vosk models are trained at 16 kHz, so recording at
+    # 16 kHz matches the acoustic model (less audio data/CPU and better
+    # accuracy than resampling 44.1 kHz). --suspend-on-start keeps the large
+    # accurate model loaded in memory between hold-key presses so dictation
+    # starts immediately instead of reloading the model every time.
+    model_dir = detect_model_dir()
+    sample_rate = detect_model_sample_rate(model_dir)
+    parts = [
+        nerd_dictation_command("begin"),
+        "--suspend-on-start",
+        "--verbose", "1",
+        "--sample-rate", str(sample_rate),
+        "--idle-time", "0.05",
+        "--full-sentence",
+    ]
+    if model_dir is not None:
+        parts.extend(["--vosk-model-dir", shlex.quote(str(model_dir))])
+    return " ".join(parts)
+
+
+DEFAULT_AUTO_PAUSE_APPS = [
+    r"(?<![a-z0-9_.])(?:wine(?:64)?(?:-preloader)?|wineserver)(?![a-z0-9_.])",
+    r"(?<![a-z0-9_.])(?:proton(?:[-_][a-z0-9.]+)?|pressure-vessel|gamescope|steam_app_\d+)(?![a-z0-9_.])",
+    r"(?<![a-z0-9_.])(?:wow(?:\.exe|classic|t)?|world[ _-]?of[ _-]?warcraft|battle\.?net(?:\.exe)?)(?![a-z0-9_.])",
+]
+
+DEFAULT_CONFIG = {
+    "hold_key": "",
+    "enabled": True,
+    "auto_pause": True,
+    "auto_pause_fullscreen": True,
+    "auto_pause_apps": list(DEFAULT_AUTO_PAUSE_APPS),
+    "begin_cmd": recommended_begin_cmd(),
+    "resume_cmd": nerd_dictation_command("resume"),
+    "end_cmd": nerd_dictation_command("suspend"),
+}
+
+
+# ---------------------------------------------------------------------------
+# X11 helpers via libX11 and ctypes
+# ---------------------------------------------------------------------------
+
+class _XKeyEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("window", ctypes.c_ulong),
+        ("root", ctypes.c_ulong),
+        ("subwindow", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("x", ctypes.c_int),
+        ("y", ctypes.c_int),
+        ("x_root", ctypes.c_int),
+        ("y_root", ctypes.c_int),
+        ("state", ctypes.c_uint),
+        ("keycode", ctypes.c_uint),
+        ("same_screen", ctypes.c_int),
+    ]
+
+
+class _XGenericEventCookie(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("extension", ctypes.c_int),
+        ("evtype", ctypes.c_int),
+        ("cookie", ctypes.c_uint),
+        ("data", ctypes.c_void_p),
+    ]
+
+
+class _XEvent(ctypes.Union):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("xkey", _XKeyEvent),
+        ("xcookie", _XGenericEventCookie),
+        ("pad", ctypes.c_long * 24),
+    ]
+
+
+class _XIRawEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("extension", ctypes.c_int),
+        ("evtype", ctypes.c_int),
+        ("time", ctypes.c_ulong),
+        ("deviceid", ctypes.c_int),
+        ("sourceid", ctypes.c_int),
+        ("detail", ctypes.c_int),
+        ("flags", ctypes.c_int),
+        ("valuators_mask_len", ctypes.c_int),
+        ("valuators_mask", ctypes.c_void_p),
+        ("valuators_values", ctypes.c_void_p),
+        ("raw_values", ctypes.c_void_p),
+    ]
+
+
+class _XIEventMask(ctypes.Structure):
+    _fields_ = [
+        ("deviceid", ctypes.c_int),
+        ("mask_len", ctypes.c_int),
+        ("mask", ctypes.POINTER(ctypes.c_ubyte)),
+    ]
+
+
+class _XModifierKeymap(ctypes.Structure):
+    _fields_ = [
+        ("max_keypermod", ctypes.c_int),
+        ("modifiermap", ctypes.POINTER(ctypes.c_ubyte)),
+    ]
+
+
+class _XErrorEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("resourceid", ctypes.c_ulong),
+        ("serial", ctypes.c_ulong),
+        ("error_code", ctypes.c_ubyte),
+        ("request_code", ctypes.c_ubyte),
+        ("minor_code", ctypes.c_ubyte),
+    ]
+
+
+_X_ERROR_HANDLER = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(_XErrorEvent))
+_X_ERROR_CODE = None
+_X11_LIB = None
+_XI_LIB = None
+
+
+def _global_x_error_handler(_display, event_ptr):
+    global _X_ERROR_CODE
+    try:
+        _X_ERROR_CODE = int(event_ptr.contents.error_code)
+    except Exception:
+        _X_ERROR_CODE = -1
+    return 0
+
+
+_X_ERROR_CB = _X_ERROR_HANDLER(_global_x_error_handler)
+
+
+def _clear_x_error():
+    global _X_ERROR_CODE
+    _X_ERROR_CODE = None
+
+
+def _get_x_error():
+    return _X_ERROR_CODE
+
+
+def _load_x11():
+    global _X11_LIB
+    if _X11_LIB is not None:
+        return _X11_LIB
+
+    libname = ctypes.util.find_library("X11") or "libX11.so.6"
+    try:
+        x = ctypes.cdll.LoadLibrary(libname)
+    except OSError as e:
+        raise RuntimeError("libX11 is required to register global shortcuts") from e
+
+    x.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    x.XOpenDisplay.restype = ctypes.c_void_p
+    x.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    x.XCloseDisplay.restype = ctypes.c_int
+    x.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+    x.XDefaultRootWindow.restype = ctypes.c_ulong
+    x.XStringToKeysym.argtypes = [ctypes.c_char_p]
+    x.XStringToKeysym.restype = ctypes.c_ulong
+    x.XKeysymToString.argtypes = [ctypes.c_ulong]
+    x.XKeysymToString.restype = ctypes.c_char_p
+    x.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    x.XKeysymToKeycode.restype = ctypes.c_ubyte
+    x.XkbKeycodeToKeysym.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_int]
+    x.XkbKeycodeToKeysym.restype = ctypes.c_ulong
+    x.XGrabKey.argtypes = [
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_uint, ctypes.c_ulong,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    ]
+    x.XGrabKey.restype = ctypes.c_int
+    x.XUngrabKey.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint, ctypes.c_ulong]
+    x.XUngrabKey.restype = ctypes.c_int
+    x.XGrabKeyboard.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_ulong,
+    ]
+    x.XGrabKeyboard.restype = ctypes.c_int
+    x.XUngrabKeyboard.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    x.XUngrabKeyboard.restype = ctypes.c_int
+    x.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    x.XSync.restype = ctypes.c_int
+    x.XPending.argtypes = [ctypes.c_void_p]
+    x.XPending.restype = ctypes.c_int
+    x.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.POINTER(_XEvent)]
+    x.XNextEvent.restype = ctypes.c_int
+    x.XConnectionNumber.argtypes = [ctypes.c_void_p]
+    x.XConnectionNumber.restype = ctypes.c_int
+    x.XQueryKeymap.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ubyte)]
+    x.XQueryKeymap.restype = ctypes.c_int
+    x.XkbSetDetectableAutoRepeat.argtypes = [
+        ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_int),
+    ]
+    x.XkbSetDetectableAutoRepeat.restype = ctypes.c_int
+    x.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+    x.XInternAtom.restype = ctypes.c_ulong
+    x.XGetWindowProperty.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong,
+        ctypes.c_long, ctypes.c_long, ctypes.c_int, ctypes.c_ulong,
+        ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_ubyte)),
+    ]
+    x.XGetWindowProperty.restype = ctypes.c_int
+    x.XFree.argtypes = [ctypes.c_void_p]
+    x.XFree.restype = ctypes.c_int
+    x.XGetInputFocus.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
+    ]
+    x.XGetInputFocus.restype = ctypes.c_int
+    x.XSetErrorHandler.argtypes = [_X_ERROR_HANDLER]
+    x.XSetErrorHandler.restype = ctypes.c_void_p
+    x.XSetErrorHandler(_X_ERROR_CB)
+    x.XQueryExtension.argtypes = [
+        ctypes.c_void_p, ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_int),
+    ]
+    x.XQueryExtension.restype = ctypes.c_int
+    x.XGetEventData.argtypes = [ctypes.c_void_p, ctypes.POINTER(_XGenericEventCookie)]
+    x.XGetEventData.restype = ctypes.c_int
+    x.XFreeEventData.argtypes = [ctypes.c_void_p, ctypes.POINTER(_XGenericEventCookie)]
+    x.XFreeEventData.restype = None
+    x.XGetModifierMapping.argtypes = [ctypes.c_void_p]
+    x.XGetModifierMapping.restype = ctypes.POINTER(_XModifierKeymap)
+    x.XFreeModifiermap.argtypes = [ctypes.POINTER(_XModifierKeymap)]
+    x.XFreeModifiermap.restype = ctypes.c_int
+    x.XQueryTree.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong,
+        ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_ulong)), ctypes.POINTER(ctypes.c_uint),
+    ]
+    x.XQueryTree.restype = ctypes.c_int
+
+    _X11_LIB = x
+    return x
+
+
+def _load_xi():
+    global _XI_LIB
+    if _XI_LIB is not None:
+        return _XI_LIB
+    libname = ctypes.util.find_library("Xi") or "libXi.so.6"
+    try:
+        xi = ctypes.cdll.LoadLibrary(libname)
+    except OSError as e:
+        raise RuntimeError("libXi is required for global shortcut monitoring") from e
+    xi.XIQueryVersion.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+    ]
+    xi.XIQueryVersion.restype = ctypes.c_int
+    xi.XISelectEvents.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(_XIEventMask), ctypes.c_int,
+    ]
+    xi.XISelectEvents.restype = ctypes.c_int
+    _XI_LIB = xi
+    return xi
+
+
+_SHIFT_MASK = 1 << 0
+_LOCK_MASK = 1 << 1
+_CONTROL_MASK = 1 << 2
+_MOD1_MASK = 1 << 3
+_MOD2_MASK = 1 << 4
+_MOD3_MASK = 1 << 5
+_MOD4_MASK = 1 << 6
+_MOD5_MASK = 1 << 7
+
+_MODIFIER_MASKS = {
+    "shift": _SHIFT_MASK,
+    "control": _CONTROL_MASK,
+    "ctrl": _CONTROL_MASK,
+    "primary": _CONTROL_MASK,
+    "alt": _MOD1_MASK,
+    "mod1": _MOD1_MASK,
+    "meta": _MOD1_MASK,
+    "mod2": _MOD2_MASK,
+    "mod3": _MOD3_MASK,
+    "super": _MOD4_MASK,
+    "mod4": _MOD4_MASK,
+    "hyper": _MOD4_MASK,
+    "mod5": _MOD5_MASK,
+}
+
+_KEY_PRESS = 2
+_KEY_RELEASE = 3
+_GENERIC_EVENT = 35
+_GRAB_MODE_ASYNC = 1
+_BAD_ACCESS = 10
+_XI_RAW_KEY_PRESS = 13
+_XI_RAW_KEY_RELEASE = 14
+_XI_ALL_MASTER_DEVICES = 1
+
+_XK_ESCAPE = 0xFF1B
+_MODIFIER_KEYSYMS = frozenset({
+    0xFFE1,  # Shift_L
+    0xFFE2,  # Shift_R
+    0xFFE3,  # Control_L
+    0xFFE4,  # Control_R
+    0xFFE5,  # Caps_Lock
+    0xFFE6,  # Shift_Lock
+    0xFFE7,  # Meta_L
+    0xFFE8,  # Meta_R
+    0xFFE9,  # Alt_L
+    0xFFEA,  # Alt_R
+    0xFFEB,  # Super_L
+    0xFFEC,  # Super_R
+    0xFFED,  # Hyper_L
+    0xFFEE,  # Hyper_R
+    0xFF7E,  # Mode_switch
+    0xFE03,  # ISO_Level3_Shift
+    0xFE11,  # ISO_Level5_Shift
+})
+
+
+class X11KeyGrabber(QObject):
+    """Monitor a global key combination and emit press/release signals."""
+
+    pressed = pyqtSignal()
+    released = pyqtSignal()
+    captured = pyqtSignal(str)
+    capture_cancelled = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._x11 = _load_x11()
+        self._xi = _load_xi()
+        self._dpy = self._x11.XOpenDisplay(None)
+        if not self._dpy:
+            raise RuntimeError("could not open the X11 display (is DISPLAY set?)")
+        self._root = self._x11.XDefaultRootWindow(self._dpy)
+
+        opcode = ctypes.c_int(0)
+        event_base = ctypes.c_int(0)
+        error_base = ctypes.c_int(0)
+        if not self._x11.XQueryExtension(
+            self._dpy,
+            b"XInputExtension",
+            ctypes.byref(opcode),
+            ctypes.byref(event_base),
+            ctypes.byref(error_base),
+        ):
+            raise RuntimeError("XInput2 is required to monitor global shortcuts")
+        self._xi_opcode = int(opcode.value)
+        major = ctypes.c_int(2)
+        minor = ctypes.c_int(0)
+        if self._xi.XIQueryVersion(
+            self._dpy, ctypes.byref(major), ctypes.byref(minor)
+        ) != 0 or major.value < 2:
+            raise RuntimeError("XInput2 version 2.0 or newer is required")
+
+        # Observe raw key events without a keyboard grab, so keys (including
+        # synthetic typing from nerd-dictation) continue to reach the
+        # focused application while the hold key is down.
+        mask_len = (_XI_RAW_KEY_RELEASE >> 3) + 1
+        mask = (ctypes.c_ubyte * mask_len)()
+        mask[_XI_RAW_KEY_PRESS >> 3] |= 1 << (_XI_RAW_KEY_PRESS & 7)
+        mask[_XI_RAW_KEY_RELEASE >> 3] |= 1 << (_XI_RAW_KEY_RELEASE & 7)
+        evmask = _XIEventMask(
+            _XI_ALL_MASTER_DEVICES,
+            mask_len,
+            ctypes.cast(mask, ctypes.POINTER(ctypes.c_ubyte)),
+        )
+        _clear_x_error()
+        status = self._xi.XISelectEvents(self._dpy, self._root, ctypes.byref(evmask), 1)
+        self._x11.XSync(self._dpy, 0)
+        if status != 0 or _get_x_error() is not None:
+            raise RuntimeError("could not select XInput2 raw key events")
+
+        self._binding = None
+        self._down = False
+        self._pending_release = None
+        self._held_keycodes = set()
+        self._modifier_map = {}
+        self._refresh_modifier_map()
+        self._refresh_held_keys()
+        self._release_timer = QTimer(self)
+        self._release_timer.setSingleShot(True)
+        self._release_timer.setInterval(12)
+        self._release_timer.timeout.connect(self._finalize_pending_release)
+
+        self._capturing = False
+        self._capture_done = False
+        self._capture_pressed = set()
+        self._capture_modifier_names = {}
+
+        self._notifier = QSocketNotifier(
+            int(self._x11.XConnectionNumber(self._dpy)),
+            QSocketNotifier.Type.Read,
+            self,
+        )
+        self._notifier.activated.connect(self._on_socket_activated)
+
+    def _lookup_keysym(self, name):
+        candidates = [name]
+        if len(name) == 1:
+            candidates.append(name.lower())
+        elif "_" in name:
+            candidates.append("_".join(p[:1].upper() + p[1:].lower() for p in name.split("_")))
+        else:
+            candidates.append(name[:1].upper() + name[1:].lower())
+        for candidate in dict.fromkeys(candidates):
+            keysym = int(self._x11.XStringToKeysym(candidate.encode("utf-8")))
+            if keysym:
+                return keysym
+        return 0
+
+    def _parse_accelerator(self, keystring):
+        text = keystring.strip()
+        if not text:
+            raise ValueError("key name cannot be empty")
+        modmask = 0
+        while text.startswith("<"):
+            end = text.find(">")
+            if end == -1:
+                raise ValueError("unclosed modifier in key name")
+            name = text[1:end].strip().lower()
+            if name not in _MODIFIER_MASKS:
+                raise ValueError(f"unknown modifier <{name}>")
+            modmask |= _MODIFIER_MASKS[name]
+            text = text[end + 1:].strip()
+        if not text:
+            raise ValueError("missing key name after modifier")
+        keysym = self._lookup_keysym(text)
+        if not keysym:
+            raise ValueError(f"unknown key name: {text!r}")
+        keycode = int(self._x11.XKeysymToKeycode(self._dpy, keysym))
+        if not keycode:
+            raise ValueError(f"key {text!r} has no keycode on this layout")
+        return keysym, keycode, modmask
+
+    def validate(self, keystring):
+        self._parse_accelerator(keystring.strip())
+
+    def _refresh_modifier_map(self):
+        modifier_map = {}
+        mapping = self._x11.XGetModifierMapping(self._dpy)
+        if mapping:
+            try:
+                info = mapping.contents
+                max_kpm = int(info.max_keypermod)
+                for modifier_index in range(8):
+                    offset = modifier_index * max_kpm
+                    for j in range(max_kpm):
+                        keycode = int(info.modifiermap[offset + j])
+                        if keycode:
+                            modifier_map[keycode] = (
+                                modifier_map.get(keycode, 0) | (1 << modifier_index)
+                            )
+            finally:
+                self._x11.XFreeModifiermap(mapping)
+        self._modifier_map = modifier_map
+
+    def _refresh_held_keys(self):
+        keys = (ctypes.c_ubyte * 32)()
+        self._x11.XQueryKeymap(self._dpy, keys)
+        held = set()
+        for byte_index in range(32):
+            value = keys[byte_index]
+            if not value:
+                continue
+            for bit_index in range(8):
+                if value & (1 << bit_index):
+                    held.add(byte_index * 8 + bit_index)
+        self._held_keycodes = held
+
+    def _current_modmask(self):
+        modmask = 0
+        for keycode in self._held_keycodes:
+            modmask |= self._modifier_map.get(keycode, 0)
+        return modmask
+
+    def _drain_events(self):
+        event = _XEvent()
+        while self._x11.XPending(self._dpy) > 0:
+            self._x11.XNextEvent(self._dpy, ctypes.byref(event))
+            if (event.type & 0x7F) == _GENERIC_EVENT:
+                if self._x11.XGetEventData(self._dpy, ctypes.byref(event.xcookie)):
+                    self._x11.XFreeEventData(self._dpy, ctypes.byref(event.xcookie))
+
+    def is_bound(self):
+        return self._binding is not None
+
+    def bind(self, keystring):
+        keystring = keystring.strip()
+        keysym, keycode, modmask = self._parse_accelerator(keystring)
+        self._binding = {
+            "keystring": keystring,
+            "keysym": keysym,
+            "keycode": keycode,
+            "modmask": modmask,
+        }
+        self._down = False
+        self._pending_release = None
+        self._release_timer.stop()
+        self._refresh_modifier_map()
+        self._refresh_held_keys()
+        self._drain_events()
+
+    def unbind(self):
+        self._binding = None
+        self._down = False
+        self._pending_release = None
+        self._release_timer.stop()
+        if self._dpy:
+            self._drain_events()
+
+    # -- recording a key combination for the "Set hold key" dialog ---------
+
+    def begin_capture(self):
+        if self._capturing:
+            return
+        self._drain_events()
+        self._capture_done = False
+        self._capture_pressed = set()
+        self._capture_modifier_names = {}
+        self._pending_release = None
+        self._release_timer.stop()
+        _clear_x_error()
+        status = self._x11.XGrabKeyboard(
+            self._dpy, self._root, 0,
+            _GRAB_MODE_ASYNC, _GRAB_MODE_ASYNC, 0,
+        )
+        self._x11.XSync(self._dpy, 0)
+        error = _get_x_error()
+        if status != 0 or error is not None:
+            self._x11.XUngrabKeyboard(self._dpy, 0)
+            self._x11.XSync(self._dpy, 0)
+            raise RuntimeError("could not grab the keyboard for key capture (another application is grabbing input)")
+        self._capturing = True
+        self._down = False
+
+    def end_capture(self):
+        if not self._capturing:
+            return
+        self._x11.XUngrabKeyboard(self._dpy, 0)
+        self._x11.XSync(self._dpy, 0)
+        self._capturing = False
+        self._capture_done = False
+        self._capture_pressed.clear()
+        self._capture_modifier_names.clear()
+        self._pending_release = None
+        self._release_timer.stop()
+        if self._dpy:
+            self._drain_events()
+            self._refresh_held_keys()
+
+    def _keysym_for_keycode(self, keycode):
+        return int(self._x11.XkbKeycodeToKeysym(self._dpy, keycode, 0, 0))
+
+    def _keysym_name(self, keysym):
+        raw = self._x11.XKeysymToString(keysym)
+        if not raw:
+            return None
+        try:
+            return raw.decode("ascii")
+        except UnicodeDecodeError:
+            return raw.decode("latin-1")
+
+    @staticmethod
+    def _modifier_prefix(state):
+        parts = []
+        if state & _SHIFT_MASK:
+            parts.append("<Shift>")
+        if state & _CONTROL_MASK:
+            parts.append("<Ctrl>")
+        if state & _MOD1_MASK:
+            parts.append("<Alt>")
+        if state & _MOD3_MASK:
+            parts.append("<Mod3>")
+        if state & _MOD4_MASK:
+            parts.append("<Super>")
+        if state & _MOD5_MASK:
+            parts.append("<Mod5>")
+        return "".join(parts)
+
+    def _on_capture_event(self, event):
+        event_type = event.type & 0x7F
+        if event_type == _KEY_PRESS:
+            self._on_capture_key_press(event.xkey)
+        elif event_type == _KEY_RELEASE:
+            self._on_capture_key_release(event.xkey)
+
+    def _on_capture_key_press(self, xkey):
+        if self._capture_done:
+            return
+        if xkey.keycode in self._capture_pressed:
+            return  # auto-repeat
+        keysym = self._keysym_for_keycode(xkey.keycode)
+        if not keysym:
+            return
+        if keysym == _XK_ESCAPE:
+            self._capture_done = True
+            self.capture_cancelled.emit()
+            return
+        name = self._keysym_name(keysym)
+        if not name:
+            return
+        self._capture_pressed.add(xkey.keycode)
+        if keysym in _MODIFIER_KEYSYMS:
+            self._capture_modifier_names[xkey.keycode] = name
+            return
+        prefix = self._modifier_prefix(xkey.state)
+        self._capture_done = True
+        self.captured.emit(prefix + name)
+
+    def _on_capture_key_release(self, xkey):
+        if self._capture_done:
+            return
+        if xkey.keycode not in self._capture_pressed:
+            return
+        self._capture_pressed.discard(xkey.keycode)
+        name = self._capture_modifier_names.pop(xkey.keycode, None)
+        if self._capture_pressed:
+            return
+        if name is not None:
+            # Only modifier key(s) were pressed: bind the modifier key itself.
+            self._capture_done = True
+            self.captured.emit(name)
+
+    # -- normal key monitoring (XInput2 raw events, no keyboard grab) -----
+
+    def _is_key_down(self, keycode):
+        keys = (ctypes.c_ubyte * 32)()
+        self._x11.XQueryKeymap(self._dpy, keys)
+        return bool(keys[keycode >> 3] & (1 << (keycode & 7)))
+
+    def _on_socket_activated(self, _socket):
+        if not self._dpy:
+            return
+        event = _XEvent()
+        while self._x11.XPending(self._dpy) > 0:
+            self._x11.XNextEvent(self._dpy, ctypes.byref(event))
+            if self._capturing:
+                event_type = event.type & 0x7F
+                if event_type in (_KEY_PRESS, _KEY_RELEASE):
+                    self._on_capture_event(event)
+                if self._capture_done:
+                    return
+                continue
+            event_type = event.type & 0x7F
+            if event_type != _GENERIC_EVENT:
+                continue
+            if not self._x11.XGetEventData(self._dpy, ctypes.byref(event.xcookie)):
+                continue
+            try:
+                if event.xcookie.extension != self._xi_opcode:
+                    continue
+                raw = ctypes.cast(
+                    event.xcookie.data, ctypes.POINTER(_XIRawEvent)
+                ).contents
+                if raw.evtype in (_XI_RAW_KEY_PRESS, _XI_RAW_KEY_RELEASE):
+                    self._on_raw_key_event(
+                        int(raw.evtype), int(raw.detail), int(raw.time)
+                    )
+            finally:
+                self._x11.XFreeEventData(self._dpy, ctypes.byref(event.xcookie))
+
+    def _finalize_pending_release(self, force=False):
+        pending = self._pending_release
+        if pending is None:
+            return
+        self._pending_release = None
+        self._release_timer.stop()
+        binding = self._binding
+        if binding is None or pending["keycode"] != binding["keycode"]:
+            return
+        if not self._down:
+            return
+        if not force and self._is_key_down(pending["keycode"]):
+            # Still held: this was an auto-repeat release event. Keep the key
+            # logically down until the real final release.
+            return
+        self._down = False
+        self.released.emit()
+
+    def _on_raw_key_event(self, evtype, keycode, timestamp):
+        binding = self._binding
+        if evtype == _XI_RAW_KEY_PRESS:
+            if self._pending_release is not None:
+                pending = self._pending_release
+                if pending["keycode"] == keycode and pending["time"] == timestamp:
+                    # Auto-repeat: X11 emits a release/press pair with the same
+                    # timestamp while the key is still physically held.
+                    self._pending_release = None
+                    self._release_timer.stop()
+                    self._held_keycodes.add(keycode)
+                    return
+                self._finalize_pending_release(force=True)
+            if binding is not None and keycode == binding["keycode"] and not self._down:
+                if binding["keysym"] in _MODIFIER_KEYSYMS:
+                    mods_ok = True
+                else:
+                    mods = self._current_modmask()
+                    ignore = _LOCK_MASK
+                    if not (binding["modmask"] & _MOD2_MASK):
+                        ignore |= _MOD2_MASK
+                    mods_ok = (
+                        (mods & ~ignore) == (binding["modmask"] & ~ignore)
+                    )
+                if mods_ok:
+                    self._down = True
+                    self.pressed.emit()
+            self._held_keycodes.add(keycode)
+        elif evtype == _XI_RAW_KEY_RELEASE:
+            if (
+                binding is not None
+                and keycode == binding["keycode"]
+                and self._down
+                and self._pending_release is None
+            ):
+                self._pending_release = {
+                    "keycode": keycode,
+                    "time": timestamp,
+                }
+                self._release_timer.start()
+            self._held_keycodes.discard(keycode)
+
+    def close(self):
+        self.end_capture()
+        self.unbind()
+        self._release_timer.stop()
+        if self._dpy:
+            self._notifier.setEnabled(False)
+            self._x11.XCloseDisplay(self._dpy)
+            self._dpy = None
+
+
+# ---------------------------------------------------------------------------
+# Automatic pause while games / Wine / Proton / fullscreen apps are active
+# ---------------------------------------------------------------------------
+
+class X11WindowMonitor(QObject):
+    blocked_changed = pyqtSignal(bool, str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._x11 = _load_x11()
+        self._dpy = self._x11.XOpenDisplay(None)
+        if not self._dpy:
+            raise RuntimeError("could not open the X11 display for window monitoring")
+        self._root = self._x11.XDefaultRootWindow(self._dpy)
+        self._atoms = {}
+        self._last_window = None
+        self._last_info = None
+        self._blocked = False
+        self._reason = ""
+        self._compiled_patterns = []
+        self._excluded_patterns = []
+        self._pause_fullscreen = True
+        self._timer = QTimer(self)
+        self._timer.setInterval(500)
+        self._timer.timeout.connect(self.check_now)
+
+    @staticmethod
+    def _match_fields(info):
+        wm_class = str(info.get("wm_class", ""))
+        process = str(info.get("process", ""))
+        fields = [wm_class, str(info.get("title", ""))]
+        fields.extend(wm_class.split())
+        for line in process.splitlines():
+            fields.append(line)
+        return [field for field in fields if field]
+
+    def set_rules(self, patterns, pause_fullscreen):
+        includes = []
+        excludes = []
+        for raw in patterns:
+            pattern = str(raw).strip()
+            if not pattern:
+                continue
+            is_exclude = pattern.startswith("!")
+            regex_text = pattern[1:].strip() if is_exclude else pattern
+            if not regex_text:
+                continue
+            try:
+                compiled = (pattern, re.compile(regex_text, re.IGNORECASE))
+            except re.error as e:
+                print(
+                    f"{APP_NAME}: ignoring invalid auto-pause pattern {pattern!r}: {e}",
+                    file=sys.stderr,
+                )
+                continue
+            if is_exclude:
+                excludes.append(compiled)
+            else:
+                includes.append(compiled)
+        self._compiled_patterns = includes
+        self._excluded_patterns = excludes
+        self._pause_fullscreen = bool(pause_fullscreen)
+        if self._dpy and self._timer.isActive():
+            self.check_now()
+
+    def start(self):
+        self._timer.start()
+        QTimer.singleShot(0, self.check_now)
+
+    def close(self):
+        self._timer.stop()
+        if self._dpy:
+            self._x11.XCloseDisplay(self._dpy)
+            self._dpy = None
+
+    def _atom(self, name):
+        atom = self._atoms.get(name)
+        if atom is None:
+            atom = int(self._x11.XInternAtom(self._dpy, name.encode("ascii"), 0))
+            self._atoms[name] = atom
+        return atom
+
+    def _get_property(self, window, name, req_type=0, long_length=1024):
+        atom = self._atom(name)
+        actual_type = ctypes.c_ulong()
+        actual_format = ctypes.c_int()
+        nitems = ctypes.c_ulong()
+        bytes_after = ctypes.c_ulong()
+        prop = ctypes.POINTER(ctypes.c_ubyte)()
+        _clear_x_error()
+        status = self._x11.XGetWindowProperty(
+            self._dpy, window, atom, 0, long_length, 0, req_type,
+            ctypes.byref(actual_type), ctypes.byref(actual_format),
+            ctypes.byref(nitems), ctypes.byref(bytes_after), ctypes.byref(prop),
+        )
+        if status != 0 or not prop:
+            if prop:
+                self._x11.XFree(prop)
+            return None, 0
+        fmt = int(actual_format.value)
+        count = int(nitems.value)
+        try:
+            if fmt == 32:
+                values = [
+                    int(ctypes.cast(prop, ctypes.POINTER(ctypes.c_ulong))[i])
+                    for i in range(count)
+                ]
+            elif fmt == 8:
+                values = ctypes.string_at(prop, count)
+            elif fmt == 16:
+                values = ctypes.string_at(prop, count * 2)
+            else:
+                values = None
+        finally:
+            self._x11.XFree(prop)
+        return values, fmt
+
+    def _active_window(self):
+        data, _fmt = self._get_property(self._root, "_NET_ACTIVE_WINDOW", req_type=33, long_length=1)
+        window = 0
+        if isinstance(data, list) and data:
+            window = int(data[0])
+        if window <= 1:
+            focus = ctypes.c_ulong(0)
+            revert = ctypes.c_int(0)
+            _clear_x_error()
+            self._x11.XGetInputFocus(self._dpy, ctypes.byref(focus), ctypes.byref(revert))
+            window = int(focus.value)
+        if window <= 1 or window == self._root:
+            return 0
+        return window
+
+    def _read_process_info(self, pid):
+        chunks = []
+        seen = set()
+        for _ in range(12):
+            if not pid or pid <= 1 or pid in seen:
+                break
+            seen.add(pid)
+            try:
+                chunks.append(Path(f"/proc/{pid}/comm").read_text(errors="replace").strip())
+            except OSError:
+                pass
+            try:
+                chunks.append(os.readlink(f"/proc/{pid}/exe"))
+            except OSError:
+                pass
+            try:
+                chunks.append(
+                    Path(f"/proc/{pid}/cmdline").read_bytes()
+                    .decode("utf-8", "replace")
+                    .replace("\x00", " ")
+                )
+            except OSError:
+                pass
+            try:
+                status = Path(f"/proc/{pid}/status").read_text(errors="replace")
+            except OSError:
+                break
+            ppid = 0
+            for line in status.splitlines():
+                if line.startswith("PPid:"):
+                    try:
+                        ppid = int(line.split(":", 1)[1].strip())
+                    except ValueError:
+                        ppid = 0
+                    break
+            pid = ppid
+        return "\n".join(chunks)
+
+    def _window_info(self, window):
+        if window == self._last_window and self._last_info is not None:
+            return self._last_info
+
+        pid = None
+        pid_data, _fmt = self._get_property(window, "_NET_WM_PID", req_type=6, long_length=1)
+        if isinstance(pid_data, list) and pid_data:
+            pid = int(pid_data[0])
+
+        wm_class = ""
+        wm_class_parts = []
+        class_data, _fmt = self._get_property(window, "WM_CLASS", long_length=256)
+        if isinstance(class_data, bytes):
+            wm_class_parts = [
+                part.decode("utf-8", "replace")
+                for part in class_data.split(b"\x00")
+                if part
+            ]
+            wm_class = " ".join(wm_class_parts)
+
+        title = ""
+        title_data, _fmt = self._get_property(window, "_NET_WM_NAME", long_length=256)
+        if isinstance(title_data, bytes):
+            title = title_data.decode("utf-8", "replace")
+        if not title:
+            title_data, _fmt = self._get_property(window, "WM_NAME", long_length=256)
+            if isinstance(title_data, bytes):
+                title = title_data.decode("utf-8", "replace")
+
+        info = {
+            "window": window,
+            "pid": pid,
+            "wm_class": wm_class,
+            "wm_class_parts": wm_class_parts,
+            "title": title,
+            "process": self._read_process_info(pid) if pid else "",
+        }
+        self._last_window = window
+        self._last_info = info
+        return info
+
+    def _is_app_window(self, window):
+        types, _fmt = self._get_property(window, "_NET_WM_WINDOW_TYPE", req_type=4, long_length=32)
+        if isinstance(types, list) and types:
+            forbidden = {
+                self._atom("_NET_WM_WINDOW_TYPE_DOCK"),
+                self._atom("_NET_WM_WINDOW_TYPE_DESKTOP"),
+                self._atom("_NET_WM_WINDOW_TYPE_TOOLBAR"),
+                self._atom("_NET_WM_WINDOW_TYPE_MENU"),
+                self._atom("_NET_WM_WINDOW_TYPE_SPLASH"),
+                self._atom("_NET_WM_WINDOW_TYPE_TOOLTIP"),
+                self._atom("_NET_WM_WINDOW_TYPE_NOTIFICATION"),
+                self._atom("_NET_WM_WINDOW_TYPE_DND"),
+                self._atom("_NET_WM_WINDOW_TYPE_DROPDOWN_MENU"),
+                self._atom("_NET_WM_WINDOW_TYPE_POPUP_MENU"),
+                self._atom("_NET_WM_WINDOW_TYPE_COMBO"),
+            }
+            if any(atom in forbidden for atom in types):
+                return False
+        states, _fmt = self._get_property(window, "_NET_WM_STATE", req_type=4, long_length=32)
+        if isinstance(states, list):
+            if (
+                self._atom("_NET_WM_STATE_SKIP_TASKBAR") in states
+                or self._atom("_NET_WM_STATE_SKIP_PAGER") in states
+            ):
+                return False
+        return True
+
+    @staticmethod
+    def _app_identity(info):
+        parts = [part.strip() for part in info.get("wm_class_parts", []) if part.strip()]
+        if parts:
+            # WM_CLASS is (instance, class); the class name is usually cleaner.
+            key = parts[1] if len(parts) > 1 else parts[0]
+        else:
+            key = ""
+        if not key:
+            process = str(info.get("process", ""))
+            key = process.splitlines()[0].strip() if process else ""
+        if not key:
+            key = str(info.get("title", "")).strip()
+        return key
+
+    def _root_children(self):
+        root_ret = ctypes.c_ulong()
+        parent_ret = ctypes.c_ulong()
+        children = ctypes.POINTER(ctypes.c_ulong)()
+        count = ctypes.c_uint(0)
+        _clear_x_error()
+        status = self._x11.XQueryTree(
+            self._dpy,
+            self._root,
+            ctypes.byref(root_ret),
+            ctypes.byref(parent_ret),
+            ctypes.byref(children),
+            ctypes.byref(count),
+        )
+        if status == 0 or not children:
+            return []
+        try:
+            return [int(children[i]) for i in range(int(count.value))]
+        finally:
+            self._x11.XFree(ctypes.cast(children, ctypes.c_void_p))
+
+    def list_open_apps(self):
+        if not self._dpy:
+            return []
+        windows, _fmt = self._get_property(
+            self._root, "_NET_CLIENT_LIST", req_type=33, long_length=1024
+        )
+        if not isinstance(windows, list) or not windows:
+            windows = self._root_children()
+        entries = {}
+        for raw_window in windows:
+            window = int(raw_window)
+            if window <= 1 or window == self._root:
+                continue
+            if not self._is_app_window(window):
+                continue
+            info = self._window_info(window)
+            if info.get("pid") == os.getpid():
+                continue
+            key = self._app_identity(info)
+            if not key:
+                continue
+            title = str(info.get("title", "")).strip()
+            group_key = key.casefold()
+            entry = entries.get(group_key)
+            if entry is None:
+                entry = {
+                    "key": key,
+                    "titles": [],
+                    "info": info,
+                    "fields": self._match_fields(info),
+                }
+                entries[group_key] = entry
+            if title and title not in entry["titles"]:
+                entry["titles"].append(title)
+        apps = []
+        for entry in entries.values():
+            label = entry["key"]
+            if entry["titles"]:
+                first_title = entry["titles"][0]
+                if first_title.casefold() != label.casefold():
+                    label = f"{label} — {first_title}"
+                if len(entry["titles"]) > 1:
+                    label += f" ({len(entry['titles'])} windows)"
+            apps.append({
+                "key": entry["key"],
+                "label": label,
+                "info": entry["info"],
+                "fields": entry["fields"],
+            })
+        apps.sort(key=lambda item: item["key"].casefold())
+        return apps
+
+    def _is_fullscreen(self, window):
+        data, _fmt = self._get_property(window, "_NET_WM_STATE", req_type=4, long_length=32)
+        if not isinstance(data, list):
+            return False
+        return self._atom("_NET_WM_STATE_FULLSCREEN") in data
+
+    @staticmethod
+    def _pattern_matches_fields(regex, fields):
+        for field in fields:
+            if regex.search(field):
+                return True
+        return False
+
+    def classify(self, info, fullscreen=False):
+        fields = self._match_fields(info)
+        reasons = []
+        excluded = any(
+            self._pattern_matches_fields(regex, fields)
+            for _pattern, regex in self._excluded_patterns
+        )
+        if not excluded:
+            for pattern, regex in self._compiled_patterns:
+                if self._pattern_matches_fields(regex, fields):
+                    match = None
+                    for field in fields:
+                        match = regex.search(field)
+                        if match:
+                            break
+                    matched_text = ((match.group(0) if match else "") or pattern).strip()
+                    if len(matched_text) > 40:
+                        matched_text = matched_text[:37] + "..."
+                    reasons.append(f"app match: {matched_text}")
+                    break
+        if fullscreen and self._pause_fullscreen:
+            reasons.append("fullscreen window")
+        if not reasons:
+            return False, ""
+        label = (info.get("title") or info.get("wm_class") or "").strip()
+        if len(label) > 60:
+            label = label[:57] + "..."
+        reason = ", ".join(reasons)
+        if label:
+            reason += f" ({label})"
+        return True, reason
+
+    def check_now(self):
+        if not self._dpy:
+            return
+        try:
+            window = self._active_window()
+            if not window:
+                self._last_window = None
+                self._last_info = None
+                blocked, reason = False, ""
+            else:
+                info = self._window_info(window)
+                if info.get("pid") == os.getpid():
+                    # Ignore our own dialogs (e.g. status) so they don't clear
+                    # an auto-pause while a game is still running behind them.
+                    return
+                fullscreen = (
+                    self._is_fullscreen(window) if self._pause_fullscreen else False
+                )
+                blocked, reason = self.classify(info, fullscreen)
+        except Exception:
+            blocked, reason = False, ""
+        if blocked != self._blocked or reason != self._reason:
+            self._blocked = blocked
+            self._reason = reason
+            self.blocked_changed.emit(blocked, reason)
+
+
+# ---------------------------------------------------------------------------
+# Hold state
+# ---------------------------------------------------------------------------
+
+class HoldState:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.key_pressed = False          # the bound key is currently held
+        self.recording = False            # dictation is currently active
+        self.bound_key = ""               # accelerator string like "F9"
+        self.begin_cmd = DEFAULT_CONFIG["begin_cmd"]
+        self.resume_cmd = DEFAULT_CONFIG["resume_cmd"]
+        self.end_cmd = DEFAULT_CONFIG["end_cmd"]
+
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+def load_config():
+    config = {
+        key: (list(value) if isinstance(value, list) else value)
+        for key, value in DEFAULT_CONFIG.items()
+    }
+    config_path = CONFIG_PATH
+    migrated = False
+    if not config_path.exists() and LEGACY_CONFIG_PATH.exists():
+        config_path = LEGACY_CONFIG_PATH
+        migrated = True
+    try:
+        raw = json.loads(config_path.read_text())
+    except FileNotFoundError:
+        return config
+    except (OSError, ValueError):
+        return config
+    if not isinstance(raw, dict):
+        return config
+    for key, default in DEFAULT_CONFIG.items():
+        value = raw.get(key)
+        if isinstance(default, bool):
+            if isinstance(value, bool):
+                config[key] = value
+        elif isinstance(default, list):
+            if isinstance(value, list):
+                config[key] = [
+                    item.strip()
+                    for item in value
+                    if isinstance(item, str) and item.strip()
+                ]
+        elif isinstance(value, str):
+            config[key] = value
+
+    # Migrate configs saved before warm suspend/resume mode.
+    if "resume_cmd" not in raw:
+        saved_begin = raw.get("begin_cmd")
+        saved_end = raw.get("end_cmd")
+        begin_is_legacy = (
+            saved_begin is None
+            or (isinstance(saved_begin, str) and saved_begin.strip() == LEGACY_DEFAULT_BEGIN_CMD)
+        )
+        end_is_legacy = (
+            saved_end is None
+            or (isinstance(saved_end, str) and saved_end.strip() == LEGACY_DEFAULT_END_CMD)
+        )
+        if begin_is_legacy and end_is_legacy:
+            config["begin_cmd"] = recommended_begin_cmd()
+            config["resume_cmd"] = DEFAULT_CONFIG["resume_cmd"]
+            config["end_cmd"] = DEFAULT_CONFIG["end_cmd"]
+        elif not isinstance(saved_end, str):
+            config["end_cmd"] = nerd_dictation_command("end")
+    if migrated:
+        try:
+            save_config(config)
+        except OSError:
+            pass
+    return config
+
+
+def save_config(config):
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    data = {key: config.get(key, DEFAULT_CONFIG[key]) for key in DEFAULT_CONFIG}
+    tmp_path = CONFIG_PATH.with_name(CONFIG_PATH.name + ".tmp")
+    try:
+        tmp_path.write_text(json.dumps(data, indent=2) + "\n")
+        os.replace(tmp_path, CONFIG_PATH)
+    except Exception:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+# ---------------------------------------------------------------------------
+# Icon helpers (generated in code, no external file needed)
+# ---------------------------------------------------------------------------
+
+_ICON_FG = QColor(0xEC, 0xEC, 0xEC)        # matches the Numix panel glyph colour
+_ICON_RECORD = QColor(0xEF, 0x55, 0x5C)  # Numix recording/notification red
+_ICON_LOADING = QColor(0x00, 0x66, 0xFF)  # bright blue while the engine loads
+_ICON_DISABLED = QColor(0x8A, 0x8F, 0x98)
+
+
+def _draw_dictation_icon(state, size):
+    """Unique nerd-dictation-tray icon: a speech bubble with a waveform.
+
+    idle: white bubble with waveform cut out
+    loading: white bubble with a blue waveform until the engine is ready
+    recording: white bubble with a red waveform
+    disabled/paused: muted bubble with pause bars cut out
+    """
+    pm = QPixmap(size, size)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    scale = size / 22.0
+    p.scale(scale, scale)
+    p.setPen(Qt.PenStyle.NoPen)
+
+    bubble = _ICON_DISABLED if state == "disabled" else _ICON_FG
+    p.setBrush(bubble)
+
+    # Speech bubble body and tail.
+    p.drawRoundedRect(QRectF(2, 3, 18, 13), 3, 3)
+    tail = QPainterPath()
+    tail.moveTo(5.4, 15.4)
+    tail.lineTo(5.0, 19.8)
+    tail.lineTo(10.4, 16.0)
+    tail.closeSubpath()
+    p.drawPath(tail)
+
+    if state == "disabled":
+        # Pause bars cut out of the bubble.
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
+        p.setBrush(Qt.GlobalColor.transparent)
+        p.drawRoundedRect(QRectF(8.1, 5.9, 2.2, 7.4), 0.9, 0.9)
+        p.drawRoundedRect(QRectF(11.7, 5.9, 2.2, 7.4), 0.9, 0.9)
+    elif state in ("loading", "recording"):
+        # Blue waveform while the engine loads, red while recording.
+        p.setBrush(_ICON_LOADING if state == "loading" else _ICON_RECORD)
+        bars = ((4.8, 6.6), (8.2, 10.6), (11.6, 8.2), (15.0, 5.4))
+        for x, height in bars:
+            p.drawRoundedRect(QRectF(x, 9.5 - height / 2.0, 2.2, height), 1.0, 1.0)
+    else:
+        # Waveform cut out of the bubble.
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
+        p.setBrush(Qt.GlobalColor.transparent)
+        bars = ((4.8, 6.6), (8.2, 10.6), (11.6, 8.2), (15.0, 5.4))
+        for x, height in bars:
+            p.drawRoundedRect(QRectF(x, 9.5 - height / 2.0, 2.2, height), 1.0, 1.0)
+
+    p.end()
+    return pm
+
+
+def _make_dictation_icon(state):
+    icon = QIcon()
+    for size in (16, 22, 24, 32, 44, 64):
+        icon.addPixmap(_draw_dictation_icon(state, size))
+    return icon
+
+
+def make_idle_icon():
+    return _make_dictation_icon("idle")
+
+
+def make_loading_icon():
+    return _make_dictation_icon("loading")
+
+
+def make_recording_icon():
+    return _make_dictation_icon("recording")
+
+
+def make_disabled_icon():
+    return _make_dictation_icon("disabled")
+
+
+# ---------------------------------------------------------------------------
+# The tray app
+# ---------------------------------------------------------------------------
+
+class TrayApp(QApplication):
+    def __init__(self, argv):
+        super().__init__(argv)
+        self.setApplicationName(APP_NAME)
+        self.setApplicationDisplayName(APP_NAME)
+        self.setQuitOnLastWindowClosed(False)
+
+        self.state = HoldState()
+        self.config = load_config()
+        self.state.begin_cmd = self.config["begin_cmd"]
+        self.state.resume_cmd = self.config["resume_cmd"]
+        self.state.end_cmd = self.config["end_cmd"]
+
+        self._auto_blocked = False
+        self._auto_block_reason = ""
+        self._daemon_proc = None
+        self._daemon_ready = False
+        self._daemon_loading = False
+        self._daemon_expected_exit = False
+        self._daemon_stderr_text = ""
+        self._daemon_line_buf = ""
+        self._daemon_check_timer = QTimer(self)
+        self._daemon_check_timer.setInterval(100)
+        self._daemon_check_timer.timeout.connect(self._check_daemon_ready)
+        self._warm_cmd_proc = None
+        self._warm_target = False
+        self._warm_applied = False
+        self._warm_phase = "idle"  # idle / starting / stopping
+        self._warm_phase_started_at = 0.0
+        self._warm_settle_until = 0.0
+        self._warm_started_seen = False
+        self._warm_phase_timer = QTimer(self)
+        self._warm_phase_timer.setInterval(20)
+        self._warm_phase_timer.timeout.connect(self._advance_warm_phase)
+        self._begin_proc = None
+        self._begin_expected_exit = False
+        self._end_procs = set()
+        self._status_dialog = None
+
+        try:
+            self.grabber = X11KeyGrabber(self)
+        except Exception as e:
+            print(f"{APP_NAME}: {e}", file=sys.stderr)
+            raise SystemExit(1)
+        self.grabber.pressed.connect(self._on_key_pressed)
+        self.grabber.released.connect(self._on_key_released)
+
+        self.idle_icon = make_idle_icon()
+        self.loading_icon = make_loading_icon()
+        self.recording_icon = make_recording_icon()
+        self.disabled_icon = make_disabled_icon()
+
+        self.tray = QSystemTrayIcon(self)
+        self.tray.setIcon(self.idle_icon)
+
+        # Keep a reference to the menu: QSystemTrayIcon does not own it.
+        self.menu = QMenu()
+        self.enabled_action = self.menu.addAction("Enabled")
+        self.enabled_action.setCheckable(True)
+        self.enabled_action.triggered.connect(self._on_enable_action)
+        self.auto_pause_action = self.menu.addAction("Auto-pause for listed apps")
+        self.auto_pause_action.setCheckable(True)
+        self.auto_pause_action.triggered.connect(self._on_auto_pause_action)
+        self.auto_pause_fullscreen_action = self.menu.addAction("Auto-pause fullscreen windows")
+        self.auto_pause_fullscreen_action.setCheckable(True)
+        self.auto_pause_fullscreen_action.triggered.connect(self._on_auto_pause_fullscreen_action)
+        self.menu.addAction("Configure auto-pause apps…").triggered.connect(self._choose_auto_pause_apps)
+        self.menu.addAction("Edit auto-pause patterns…").triggered.connect(self._edit_auto_pause_patterns)
+        self.menu.addSeparator()
+        self.menu.addAction("Set hold key…").triggered.connect(self._choose_hold_key)
+        self.menu.addAction("Set begin command…").triggered.connect(self._choose_begin_cmd)
+        self.menu.addAction("Set resume command…").triggered.connect(self._choose_resume_cmd)
+        self.menu.addAction("Set end command…").triggered.connect(self._choose_end_cmd)
+        self.menu.addAction("Reset to recommended settings").triggered.connect(self._reset_recommended)
+        self.menu.addSeparator()
+        self.menu.addAction("Status").triggered.connect(self._show_status)
+        self.menu.addSeparator()
+        self.menu.addAction("Quit").triggered.connect(self.quit)
+        self.tray.setContextMenu(self.menu)
+        self.tray.show()
+
+        self.monitor = None
+        try:
+            self.monitor = X11WindowMonitor(self)
+            self.monitor.set_rules(
+                self.config.get("auto_pause_apps", DEFAULT_AUTO_PAUSE_APPS),
+                self.config.get("auto_pause_fullscreen", True),
+            )
+            self.monitor.blocked_changed.connect(self._on_auto_block_changed)
+            self.monitor.start()
+        except Exception as e:
+            print(f"{APP_NAME}: auto-pause monitor unavailable: {e}", file=sys.stderr)
+
+        self.state.bound_key = self.config.get("hold_key", "").strip()
+        self._refresh_activation()
+
+    # -- config persistence / status --------------------------------------
+
+    def _persist_config(self):
+        try:
+            save_config(self.config)
+        except OSError as e:
+            self._show_message(f"Could not save configuration:\n{e}")
+
+    def _warm_mode(self):
+        return "--suspend-on-start" in self.state.begin_cmd
+
+    def _effective_enabled(self):
+        if not self.config.get("enabled", True):
+            return False
+        if self.config.get("auto_pause", True) and self._auto_blocked:
+            return False
+        return True
+
+    def _show_message(self, msg, duration=4000):
+        self.tray.showMessage(
+            APP_NAME,
+            msg,
+            QSystemTrayIcon.MessageIcon.Information,
+            duration,
+        )
+
+    def _update_ui(self):
+        effective = self._effective_enabled()
+        if self.state.recording and effective:
+            icon = self.recording_icon
+        elif not effective:
+            icon = self.disabled_icon
+        elif (
+            self._warm_mode()
+            and self._daemon_loading
+            and not self._daemon_ready
+        ):
+            icon = self.loading_icon
+        else:
+            icon = self.idle_icon
+        self.tray.setIcon(icon)
+
+        auto_paused = (
+            self.config.get("auto_pause", True) and self._auto_blocked
+        )
+        if not self.config.get("enabled", True):
+            tooltip = f"{APP_NAME} — disabled"
+        elif auto_paused:
+            tooltip = f"{APP_NAME} — auto-paused: {self._auto_block_reason}"
+        elif not self.state.bound_key:
+            tooltip = f"{APP_NAME} — no key bound"
+        elif (
+            self._warm_mode()
+            and self._daemon_loading
+            and not self._daemon_ready
+        ):
+            tooltip = f"{APP_NAME} — loading model… (hold {self.state.bound_key})"
+        else:
+            tooltip = f"{APP_NAME} — hold {self.state.bound_key} to dictate"
+        self.tray.setToolTip(tooltip)
+
+        if auto_paused:
+            self.enabled_action.setText("Paused (auto-pause)")
+            self.enabled_action.setChecked(False)
+            self.enabled_action.setEnabled(False)
+        else:
+            self.enabled_action.setText("Enabled")
+            self.enabled_action.setChecked(bool(self.config.get("enabled", True)))
+            self.enabled_action.setEnabled(True)
+        self.auto_pause_action.setChecked(bool(self.config.get("auto_pause", True)))
+        self.auto_pause_fullscreen_action.setChecked(
+            bool(self.config.get("auto_pause_fullscreen", True))
+        )
+
+    # -- enable / disable / auto-pause ------------------------------------
+
+    def _refresh_activation(self):
+        should_grab = self._effective_enabled() and bool(self.state.bound_key)
+        if should_grab:
+            if not self.grabber.is_bound():
+                try:
+                    self.grabber.bind(self.state.bound_key)
+                except Exception as e:
+                    self._show_message(f"Cannot bind {self.state.bound_key!r}:\n{e}")
+            if self.grabber.is_bound() and self._warm_mode():
+                self._ensure_daemon()
+        else:
+            self._stop_engine()
+            if self.grabber.is_bound():
+                self.grabber.unbind()
+        self._update_ui()
+
+    def _stop_engine(self):
+        with self.state.lock:
+            self.state.recording = False
+            self.state.key_pressed = False
+        self._warm_target = False
+        self._warm_phase = "idle"
+        self._warm_phase_timer.stop()
+        self._stop_warm_command()
+        self._stop_warm_daemon()
+        self._stop_direct_process()
+        self._warm_applied = False
+
+    def _on_enable_action(self, checked):
+        self.config["enabled"] = bool(checked)
+        self._persist_config()
+        self._refresh_activation()
+        self._show_message("Dictation enabled." if checked else "Dictation disabled.", 2000)
+
+    def _on_auto_pause_action(self, checked):
+        self.config["auto_pause"] = bool(checked)
+        self._persist_config()
+        self._refresh_activation()
+
+    def _on_auto_pause_fullscreen_action(self, checked):
+        self.config["auto_pause_fullscreen"] = bool(checked)
+        self._persist_config()
+        if self.monitor is not None:
+            self.monitor.set_rules(
+                self.config.get("auto_pause_apps", DEFAULT_AUTO_PAUSE_APPS),
+                self.config.get("auto_pause_fullscreen", True),
+            )
+        self._refresh_activation()
+
+    @staticmethod
+    def _pattern_matches(regex, fields):
+        return any(regex.search(field) for field in fields)
+
+    @staticmethod
+    def _regex_matches_text(pattern, fields):
+        try:
+            regex = re.compile(pattern, re.IGNORECASE)
+        except re.error:
+            return False
+        return any(regex.search(field) for field in fields)
+
+    def _app_is_auto_paused(self, fields, patterns):
+        included = False
+        excluded = False
+        for raw in patterns:
+            pattern = str(raw).strip()
+            if not pattern:
+                continue
+            is_exclude = pattern.startswith("!")
+            regex_text = pattern[1:].strip() if is_exclude else pattern
+            if not regex_text:
+                continue
+            try:
+                regex = re.compile(regex_text, re.IGNORECASE)
+            except re.error:
+                continue
+            if self._pattern_matches(regex, fields):
+                if is_exclude:
+                    excluded = True
+                else:
+                    included = True
+        return included and not excluded
+
+    @staticmethod
+    def _exact_app_pattern(key):
+        return "^" + re.escape(key) + "$"
+
+    def _apply_auto_pause_apps(self, patterns):
+        self.config["auto_pause_apps"] = patterns
+        self._persist_config()
+        if self.monitor is not None:
+            self.monitor.set_rules(
+                self.config["auto_pause_apps"],
+                self.config.get("auto_pause_fullscreen", True),
+            )
+        self._refresh_activation()
+
+    def _choose_auto_pause_apps(self):
+        if self.monitor is None:
+            self._show_message("Window monitor is not available.")
+            return
+        apps = self.monitor.list_open_apps()
+        current_patterns = list(self.config.get("auto_pause_apps", DEFAULT_AUTO_PAUSE_APPS))
+
+        dlg = QDialog()
+        dlg.setWindowTitle("Auto-pause apps")
+        layout = QVBoxLayout(dlg)
+        label = QLabel(
+            "Check the open applications that should auto-pause dictation while active.\n"
+            "Applications are matched by WM_CLASS/process name. Fullscreen windows are\n"
+            "controlled separately by “Auto-pause fullscreen windows”."
+        )
+        label.setWordWrap(True)
+        app_list = QListWidget()
+        app_list.setMinimumHeight(220)
+        items = []
+        for app in apps:
+            checked = self._app_is_auto_paused(app["fields"], current_patterns)
+            item = QListWidgetItem(app["label"])
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(
+                Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+            )
+            item.setData(Qt.ItemDataRole.UserRole, app)
+            app_list.addItem(item)
+            items.append(item)
+        if not apps:
+            placeholder = QListWidgetItem("No open application windows found")
+            placeholder.setFlags(Qt.ItemFlag.NoItemFlags)
+            app_list.addItem(placeholder)
+
+        box = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        box.accepted.connect(dlg.accept)
+        box.rejected.connect(dlg.reject)
+        layout.addWidget(label)
+        layout.addWidget(app_list)
+        layout.addWidget(box)
+        dlg.resize(640, 420)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        patterns = list(current_patterns)
+        for item in items:
+            app = item.data(Qt.ItemDataRole.UserRole)
+            fields = app["fields"]
+            was_checked = self._app_is_auto_paused(fields, current_patterns)
+            now_checked = item.checkState() == Qt.CheckState.Checked
+            if now_checked == was_checked:
+                continue
+            exact = self._exact_app_pattern(app["key"])
+            if now_checked:
+                patterns = [
+                    p for p in patterns
+                    if not (
+                        isinstance(p, str)
+                        and p.strip().startswith("!")
+                        and self._regex_matches_text(p.strip()[1:].strip(), fields)
+                    )
+                ]
+                if not any(
+                    isinstance(p, str)
+                    and p.strip()
+                    and not p.strip().startswith("!")
+                    and self._regex_matches_text(p.strip(), fields)
+                    for p in patterns
+                ):
+                    patterns.append(exact)
+            else:
+                patterns = [p for p in patterns if p != exact]
+                still_included = any(
+                    isinstance(p, str)
+                    and p.strip()
+                    and not p.strip().startswith("!")
+                    and self._regex_matches_text(p.strip(), fields)
+                    for p in patterns
+                )
+                if still_included:
+                    already_excluded = any(
+                        isinstance(p, str)
+                        and p.strip().startswith("!")
+                        and p.strip()[1:].strip()
+                        and self._regex_matches_text(p.strip()[1:].strip(), fields)
+                        for p in patterns
+                    )
+                    if not already_excluded:
+                        patterns.append("!" + exact)
+
+        patterns = list(dict.fromkeys(p for p in patterns if isinstance(p, str) and p.strip()))
+        self._apply_auto_pause_apps(patterns)
+        self._show_message(
+            f"Auto-pause apps updated ({len(patterns)} pattern(s)).", 2000
+        )
+
+    def _edit_auto_pause_patterns(self):
+        dlg = QDialog()
+        dlg.setWindowTitle("Auto-pause patterns")
+        layout = QVBoxLayout(dlg)
+        label = QLabel(
+            "Dictation auto-pauses while an active window matches any include line below.\n"
+            "Each line is a case-insensitive regular expression matched against the\n"
+            "window title, WM_CLASS, and process name/path/command line.\n"
+            "Prefix a line with ! to exclude matching apps.\n"
+            "Remove all lines to disable app-based auto-pause."
+        )
+        label.setWordWrap(True)
+        edit = QPlainTextEdit()
+        edit.setPlainText("\n".join(self.config.get("auto_pause_apps", DEFAULT_AUTO_PAUSE_APPS)))
+        edit.setMinimumHeight(180)
+        box = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        restore_btn = box.addButton("Restore defaults", QDialogButtonBox.ButtonRole.ResetRole)
+        restore_btn.clicked.connect(
+            lambda: edit.setPlainText("\n".join(DEFAULT_AUTO_PAUSE_APPS))
+        )
+        result = {}
+
+        def on_accept():
+            patterns = []
+            for line in edit.toPlainText().splitlines():
+                pattern = line.strip()
+                if not pattern:
+                    continue
+                regex_text = pattern[1:].strip() if pattern.startswith("!") else pattern
+                if not regex_text:
+                    self._show_message("Empty exclusion pattern (a regex must follow !).", 3000)
+                    edit.setFocus()
+                    return
+                try:
+                    re.compile(regex_text, re.IGNORECASE)
+                except re.error as e:
+                    self._show_message(f"Invalid pattern {pattern!r}:\n{e}", 3000)
+                    edit.setFocus()
+                    return
+                patterns.append(pattern)
+            result["patterns"] = patterns
+            dlg.accept()
+
+        box.accepted.connect(on_accept)
+        box.rejected.connect(dlg.reject)
+        layout.addWidget(label)
+        layout.addWidget(edit)
+        layout.addWidget(box)
+        dlg.resize(600, 320)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        patterns = result.get("patterns", [])
+        self._apply_auto_pause_apps(patterns)
+        self._show_message(
+            f"Auto-pause patterns updated ({len(patterns)} pattern(s)).",
+            2000,
+        )
+
+    def _on_auto_block_changed(self, blocked, reason):
+        if blocked == self._auto_blocked and reason == self._auto_block_reason:
+            return
+        was_effective = self._effective_enabled()
+        self._auto_blocked = blocked
+        self._auto_block_reason = reason
+        now_effective = self._effective_enabled()
+        self._refresh_activation()
+        if was_effective != now_effective and self.config.get("enabled", True):
+            if not now_effective:
+                self._show_message(f"Dictation paused: {reason}", 3000)
+            else:
+                self._show_message("Dictation resumed.", 2000)
+
+    # -- warm nerd-dictation engine (suspend/resume) ----------------------
+
+    def _daemon_pid(self):
+        proc = self._daemon_proc
+        if proc is None:
+            return 0
+        try:
+            return int(proc.processId())
+        except Exception:
+            return 0
+
+    def _daemon_proc_state(self):
+        pid = self._daemon_pid()
+        if pid <= 0:
+            return ""
+        try:
+            status = Path(f"/proc/{pid}/status").read_text(errors="replace")
+        except OSError:
+            return ""
+        for line in status.splitlines():
+            if line.startswith("State:"):
+                value = line.split(":", 1)[1].strip()
+                return value[:1] if value else ""
+        return ""
+
+    def _daemon_supports_signals(self):
+        pid = self._daemon_pid()
+        if pid <= 0:
+            return False
+        try:
+            cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
+        except OSError:
+            return False
+        if b"nerd-dictation" in cmdline:
+            return True
+        # Fall back to the cookie PID (covers renamed/custom script paths).
+        for cookie in (Path("/tmp/nerd-dictation.cookie"),):
+            try:
+                if int(cookie.read_text().strip()) == pid:
+                    return True
+            except Exception:
+                pass
+        return False
+
+    @staticmethod
+    def _command_is_nerd_action(cmd, action):
+        try:
+            tokens = shlex.split(cmd)
+        except ValueError:
+            return False
+        if not tokens or tokens[-1] != action:
+            return False
+        return any("nerd-dictation" in token for token in tokens)
+
+    def _use_direct_signals(self, action):
+        cmd = self.state.resume_cmd if action == "resume" else self.state.end_cmd
+        return self._command_is_nerd_action(cmd, action) and self._daemon_supports_signals()
+
+    def _send_daemon_signal(self, sig):
+        pid = self._daemon_pid()
+        if pid <= 0:
+            return False
+        try:
+            os.kill(pid, sig)
+            return True
+        except OSError:
+            return False
+
+    def _daemon_verbose(self):
+        return "--verbose" in self.state.begin_cmd
+
+    def _ensure_daemon(self):
+        if not self._warm_mode():
+            return
+        if self._daemon_proc is not None:
+            return
+        if not self._effective_enabled() or not self.state.bound_key:
+            return
+        cmd = self.state.begin_cmd.strip()
+        if not cmd:
+            return
+        proc = QProcess(self)
+        proc.setStandardOutputFile(os.devnull)
+        proc.started.connect(lambda p=proc: self._on_daemon_started(p))
+        proc.readyReadStandardError.connect(lambda p=proc: self._read_daemon_stderr(p))
+        proc.finished.connect(lambda code, status, p=proc: self._on_daemon_finished(p, code))
+        proc.errorOccurred.connect(lambda err, p=proc: self._on_daemon_error(p, err))
+        self._daemon_proc = proc
+        self._daemon_ready = False
+        self._daemon_loading = True
+        self._daemon_expected_exit = False
+        self._daemon_stderr_text = ""
+        self._daemon_line_buf = ""
+        self._warm_phase = "idle"
+        self._warm_applied = False
+        self._warm_phase_timer.stop()
+        self._daemon_check_timer.start()
+        proc.start("/bin/sh", ["-c", cmd])
+        self._update_ui()
+
+    def _on_daemon_started(self, proc):
+        if proc is not self._daemon_proc:
+            return
+        self._check_daemon_ready()
+
+    def _handle_daemon_line(self, proc, line):
+        if proc is not self._daemon_proc:
+            return
+        stripped = line.strip()
+        if not self._daemon_ready and "Model loaded." in stripped:
+            self._mark_daemon_ready(proc)
+        if stripped == "Recording." and self._warm_phase == "starting":
+            self._warm_started_seen = True
+            self._advance_warm_phase()
+
+    def _read_daemon_stderr(self, proc):
+        if proc is not self._daemon_proc:
+            return
+        try:
+            data = bytes(proc.readAllStandardError())
+        except Exception:
+            return
+        if not data:
+            return
+        text = data.decode("utf-8", "replace")
+        self._daemon_stderr_text = (self._daemon_stderr_text + text)[-8192:]
+        self._daemon_line_buf += text
+        while "\n" in self._daemon_line_buf:
+            line, self._daemon_line_buf = self._daemon_line_buf.split("\n", 1)
+            self._handle_daemon_line(proc, line)
+
+    def _check_daemon_ready(self):
+        proc = self._daemon_proc
+        if proc is None or self._daemon_ready:
+            return
+        self._read_daemon_stderr(proc)
+        if self._daemon_ready:
+            return
+        state = self._daemon_proc_state()
+        if state.startswith(("T", "t")):
+            self._mark_daemon_ready(proc)
+
+    def _mark_daemon_ready(self, proc):
+        if proc is not self._daemon_proc or self._daemon_ready:
+            return
+        self._daemon_ready = True
+        self._daemon_loading = False
+        self._daemon_check_timer.stop()
+        self._warm_phase = "idle"
+        self._warm_applied = False
+        self._warm_phase_timer.stop()
+        self._update_ui()
+        if self.state.key_pressed and self._effective_enabled():
+            self._start_dictation()
+        self._show_message("Dictation engine ready.", 2000)
+
+    def _on_daemon_error(self, proc, error):
+        if proc is not self._daemon_proc:
+            return
+        if error == QProcess.ProcessError.FailedToStart:
+            self._daemon_proc = None
+            self._daemon_ready = False
+            self._daemon_loading = False
+            self._daemon_check_timer.stop()
+            self._warm_phase = "idle"
+            self._warm_phase_timer.stop()
+            with self.state.lock:
+                self.state.recording = False
+            self._update_ui()
+            self._show_message("Failed to start the dictation engine.")
+
+    def _on_daemon_finished(self, proc, exit_code):
+        if proc is not self._daemon_proc:
+            return
+        expected = self._daemon_expected_exit
+        stderr_tail = self._daemon_stderr_text.strip()
+        self._daemon_proc = None
+        self._daemon_ready = False
+        self._daemon_loading = False
+        self._daemon_check_timer.stop()
+        self._warm_phase = "idle"
+        self._warm_phase_timer.stop()
+        self._warm_applied = False
+        self._warm_target = False
+        with self.state.lock:
+            was_recording = self.state.recording
+            self.state.recording = False
+            self.state.key_pressed = False
+        if was_recording:
+            self._update_ui()
+        if not expected and self._effective_enabled():
+            detail = ""
+            if stderr_tail:
+                last_line = stderr_tail.splitlines()[-1]
+                if last_line and not last_line.startswith("Model loaded"):
+                    detail = f"\n{last_line[:200]}"
+            self._show_message(f"Dictation engine exited with code {exit_code}.{detail}")
+        self._stop_warm_command()
+        self._warm_applied = False
+        self._update_ui()
+
+    def _stop_warm_daemon(self):
+        self._daemon_check_timer.stop()
+        self._warm_phase_timer.stop()
+        self._warm_phase = "idle"
+        self._daemon_loading = False
+        self._daemon_ready = False
+        proc = self._daemon_proc
+        if proc is not None:
+            self._daemon_proc = None
+            self._daemon_expected_exit = True
+            proc.kill()
+            proc.waitForFinished(300)
+            proc.deleteLater()
+        self._warm_applied = False
+
+    def _stop_warm_command(self):
+        proc = self._warm_cmd_proc
+        if proc is not None:
+            self._warm_cmd_proc = None
+            try:
+                proc.kill()
+                proc.waitForFinished(300)
+            except Exception:
+                pass
+            proc.deleteLater()
+
+    def _pump_warm_actions(self):
+        if self._warm_phase != "idle":
+            return
+        if not self._warm_mode():
+            return
+        if self._daemon_proc is None or not self._daemon_ready:
+            return
+        if self._warm_target == self._warm_applied:
+            return
+        want_resume = self._warm_target
+        self._warm_phase = "starting" if want_resume else "stopping"
+        self._warm_phase_started_at = time.monotonic()
+        self._warm_settle_until = 0.0
+        self._warm_started_seen = False
+        self._warm_phase_timer.start()
+
+        action = "resume" if want_resume else "suspend"
+        if self._use_direct_signals(action):
+            sig = signal.SIGCONT if want_resume else signal.SIGUSR1
+            if not self._send_daemon_signal(sig):
+                self._fail_warm_phase(f"Could not signal the dictation engine ({action}).")
+                return
+            return
+
+        cmd = (self.state.resume_cmd if want_resume else self.state.end_cmd).strip()
+        if not cmd:
+            self._fail_warm_phase(f"Dictation {action} command is empty.")
+            return
+        proc = QProcess(self)
+        proc.setStandardOutputFile(os.devnull)
+        proc.setStandardErrorFile(os.devnull)
+        self._warm_cmd_proc = proc
+        proc.finished.connect(
+            lambda code, status, p=proc, w=want_resume: self._on_warm_command_finished(p, w, code)
+        )
+        proc.errorOccurred.connect(
+            lambda err, p=proc, w=want_resume: self._on_warm_command_error(p, w, err)
+        )
+        proc.start("/bin/sh", ["-c", cmd])
+
+    def _advance_warm_phase(self):
+        if self._warm_phase == "idle":
+            self._warm_phase_timer.stop()
+            return
+        if self._daemon_proc is None:
+            self._fail_warm_phase("Dictation engine stopped unexpectedly.")
+            return
+        state = self._daemon_proc_state()
+        now = time.monotonic()
+
+        if self._warm_phase == "starting":
+            # With --verbose 1 nerd-dictation prints "Recording." once recording
+            # has been (re)started. Without verbose, fall back to process state.
+            if self._warm_started_seen or (
+                not self._daemon_verbose() and state in ("S", "R")
+            ):
+                if self._warm_settle_until == 0.0:
+                    # Give nerd-dictation a moment to finish starting parec.
+                    self._warm_settle_until = now + 0.05
+                if now >= self._warm_settle_until:
+                    self._warm_phase = "idle"
+                    self._warm_phase_timer.stop()
+                    self._warm_applied = True
+                    self._pump_warm_actions()
+                    self._update_ui()
+            elif now - self._warm_phase_started_at > 5.0:
+                self._fail_warm_phase("Dictation engine did not resume in time.")
+        elif self._warm_phase == "stopping":
+            # SIGSTOP is only reached after nerd-dictation has finished processing
+            # and typing the final result, so waiting for T avoids resume races.
+            if state == "T":
+                self._warm_phase = "idle"
+                self._warm_phase_timer.stop()
+                self._warm_applied = False
+                self._pump_warm_actions()
+                self._update_ui()
+            elif now - self._warm_phase_started_at > 15.0:
+                self._fail_warm_phase("Dictation engine did not suspend in time.")
+
+    def _fail_warm_phase(self, message):
+        phase = self._warm_phase
+        self._warm_phase = "idle"
+        self._warm_phase_timer.stop()
+        self._stop_warm_command()
+        self._show_message(message)
+        self._warm_target = False
+        self._warm_applied = False
+        if phase == "stopping":
+            self._stop_warm_daemon()
+        with self.state.lock:
+            self.state.recording = False
+        self._update_ui()
+
+    def _on_warm_command_error(self, proc, want_resume, error):
+        if proc is not self._warm_cmd_proc:
+            return
+        if error == QProcess.ProcessError.FailedToStart:
+            self._warm_cmd_proc = None
+            proc.deleteLater()
+            action = "resume" if want_resume else "suspend"
+            self._fail_warm_phase(f"Dictation {action} command failed to start.")
+
+    def _on_warm_command_finished(self, proc, want_resume, exit_code):
+        if proc is not self._warm_cmd_proc:
+            return
+        self._warm_cmd_proc = None
+        proc.deleteLater()
+        if exit_code != 0:
+            action = "resume" if want_resume else "suspend"
+            self._fail_warm_phase(f"Dictation {action} command exited with code {exit_code}.")
+            return
+        # The phase timer (or verbose output) confirms the actual engine state.
+        self._advance_warm_phase()
+
+    # -- dictation key handling -------------------------------------------
+
+    def _on_key_pressed(self):
+        with self.state.lock:
+            if self.state.key_pressed:
+                return
+            self.state.key_pressed = True
+            recording = self.state.recording
+        if not recording:
+            self._start_dictation()
+
+    def _on_key_released(self):
+        with self.state.lock:
+            if not self.state.key_pressed:
+                return
+            self.state.key_pressed = False
+            should_end = self.state.recording
+        if should_end:
+            self._end_dictation()
+
+    def _start_dictation(self):
+        if not self._effective_enabled():
+            return
+        cmd = self.state.begin_cmd.strip()
+        if not cmd:
+            self._show_message("No dictation command set.")
+            return
+
+        if self._warm_mode():
+            if self._daemon_proc is None:
+                self._ensure_daemon()
+                self._show_message("Loading dictation engine…", 2000)
+                return
+            if not self._daemon_ready:
+                self._show_message("Dictation engine is still loading, please wait…", 2000)
+                return
+            with self.state.lock:
+                if self.state.recording:
+                    return
+                self.state.recording = True
+            self._warm_target = True
+            self._update_ui()
+            self._pump_warm_actions()
+            return
+
+        # Direct mode (custom begin command without --suspend-on-start).
+        with self.state.lock:
+            if self.state.recording:
+                return
+            self.state.recording = True
+        self._begin_expected_exit = False
+        proc = QProcess(self)
+        proc.setStandardOutputFile(os.devnull)
+        proc.setStandardErrorFile(os.devnull)
+        proc.started.connect(lambda p=proc: self._on_begin_started(p))
+        proc.finished.connect(lambda code, status, p=proc: self._on_begin_finished(p, code))
+        proc.errorOccurred.connect(lambda err, p=proc: self._on_begin_error(p, err))
+        self._begin_proc = proc
+        self._update_ui()
+        proc.start("/bin/sh", ["-c", cmd])
+
+    def _end_dictation(self):
+        with self.state.lock:
+            if not self.state.recording:
+                return
+            self.state.recording = False
+        self._update_ui()
+
+        if self._warm_mode():
+            self._warm_target = False
+            self._pump_warm_actions()
+            return
+
+        cmd = self.state.end_cmd.strip() or DEFAULT_CONFIG["end_cmd"]
+        self._begin_expected_exit = True
+        proc = QProcess(self)
+        proc.setStandardOutputFile(os.devnull)
+        proc.setStandardErrorFile(os.devnull)
+        self._end_procs.add(proc)
+        proc.finished.connect(lambda code, status, p=proc: self._on_end_finished(p, code))
+        proc.errorOccurred.connect(lambda err, p=proc: self._on_end_error(p, err))
+        proc.start("/bin/sh", ["-c", cmd])
+
+    # -- direct mode process callbacks ------------------------------------
+
+    def _on_begin_started(self, proc):
+        if proc is not self._begin_proc:
+            return
+
+    def _on_begin_error(self, proc, error):
+        if proc is not self._begin_proc:
+            return
+        if error == QProcess.ProcessError.FailedToStart:
+            self._begin_proc = None
+            with self.state.lock:
+                self.state.recording = False
+            self._update_ui()
+            self._show_message("Failed to start the dictation command.")
+
+    def _on_begin_finished(self, proc, exit_code):
+        if proc is not self._begin_proc:
+            return
+        self._begin_proc = None
+        expected = self._begin_expected_exit
+        self._begin_expected_exit = False
+        with self.state.lock:
+            was_recording = self.state.recording
+            if was_recording:
+                self.state.recording = False
+        if was_recording:
+            self._update_ui()
+            if exit_code != 0:
+                self._show_message(f"Dictation command exited with code {exit_code}.")
+            elif not expected:
+                self._show_message("Dictation command exited unexpectedly.")
+
+    def _stop_direct_process(self):
+        proc = self._begin_proc
+        if proc is not None:
+            self._begin_proc = None
+            self._begin_expected_exit = True
+            proc.kill()
+            proc.waitForFinished(300)
+            proc.deleteLater()
+        self._begin_proc = None
+
+    def _on_end_error(self, proc, error):
+        if error != QProcess.ProcessError.FailedToStart:
+            return
+        self._end_procs.discard(proc)
+        proc.deleteLater()
+        self._show_message("Failed to start the dictation end command.")
+
+    def _on_end_finished(self, proc, exit_code):
+        self._end_procs.discard(proc)
+        proc.deleteLater()
+        if exit_code != 0:
+            self._show_message(f"Dictation end command exited with code {exit_code}.")
+
+    def _show_status(self):
+        if self._status_dialog is not None:
+            self._status_dialog.raise_()
+            self._status_dialog.activateWindow()
+            return
+        dlg = QDialog()
+        self._status_dialog = dlg
+        dlg.setWindowTitle(f"{APP_NAME} status")
+        layout = QVBoxLayout(dlg)
+        layout.setContentsMargins(18, 16, 18, 14)
+        layout.setSpacing(12)
+        state = self.state
+        with state.lock:
+            key_pressed = state.key_pressed
+            recording = state.recording
+
+        enabled = bool(self.config.get("enabled", True))
+        auto_pause = bool(self.config.get("auto_pause", True))
+        auto_fullscreen = bool(self.config.get("auto_pause_fullscreen", True))
+        app_patterns = self.config.get("auto_pause_apps", DEFAULT_AUTO_PAUSE_APPS)
+        auto_paused = auto_pause and self._auto_blocked
+        warm = self._warm_mode()
+
+        if not enabled:
+            status_text, status_color = "Disabled", "#6b7280"
+        elif auto_paused:
+            status_text, status_color = "Auto-paused", "#d97706"
+        elif recording:
+            status_text, status_color = "Recording", "#dc2626"
+        elif warm and self._daemon_loading and not self._daemon_ready:
+            status_text, status_color = "Loading model…", "#d97706"
+        else:
+            status_text, status_color = "Ready", "#16a34a"
+
+        if warm:
+            if self._daemon_ready:
+                engine = "Warm — model loaded and suspended"
+            elif self._daemon_loading or self._daemon_proc is not None:
+                engine = "Warm — loading model…"
+            else:
+                engine = "Warm — stopped"
+        else:
+            engine = "Direct — cold start on each key press"
+
+        def yes_no(value):
+            return "Yes" if value else "No"
+
+        def md_code(text):
+            return "`" + (text or "(empty)").replace("`", "\\`") + "`"
+
+        status_value = (
+            f"<span style='color:{status_color}; font-weight:700;'>"
+            f"● {html.escape(status_text)}</span>"
+        )
+        markdown = "\n".join([
+            f"## {APP_NAME} status",
+            "",
+            "### State",
+            f"- **Status:** {status_value}",
+            f"- **Hold key:** {md_code(state.bound_key) if state.bound_key else '*(none)*'}",
+            f"- **Key held:** {yes_no(key_pressed)}",
+            f"- **Dictation running:** {yes_no(recording)}",
+            f"- **Enabled (manual):** {yes_no(enabled)}",
+            "",
+            "### Auto-pause",
+            f"- **Currently paused:** {html.escape(self._auto_block_reason) if auto_paused else 'No'}",
+            f"- **Auto-pause for listed apps:** {yes_no(auto_pause)}",
+            f"- **Auto-pause fullscreen windows:** {yes_no(auto_fullscreen)}",
+            f"- **Listed app patterns:** {len(app_patterns)} configured",
+            "",
+            "### Engine",
+            f"- **Mode:** {html.escape(engine)}",
+            f"- **Begin command:** {md_code(state.begin_cmd)}",
+            f"- **Resume command:** {md_code(state.resume_cmd)}",
+            f"- **End command:** {md_code(state.end_cmd)}",
+        ])
+        label = QLabel(markdown)
+        label.setTextFormat(Qt.TextFormat.MarkdownText)
+        label.setWordWrap(True)
+        label.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        btn = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok)
+        btn.accepted.connect(dlg.accept)
+        layout.addWidget(label)
+        layout.addWidget(btn)
+        dlg.setMinimumWidth(680)
+        dlg.adjustSize()
+        try:
+            dlg.exec()
+        finally:
+            self._status_dialog = None
+            dlg.deleteLater()
+
+    # -- hold-key capture dialog ------------------------------------------
+
+    def _capture_hold_key_dialog(self):
+        dlg = QDialog()
+        dlg.setWindowTitle("Set hold key")
+        layout = QVBoxLayout(dlg)
+        text = (
+            "Press the key or key combination you want to hold for dictation.\n\n"
+            "Examples: F9, F10, Super_L, <Super>d, <Ctrl><Alt>Delete.\n"
+            "Press Esc to cancel."
+        )
+        if self.state.bound_key:
+            text += f"\n\nCurrent hold key: {self.state.bound_key}"
+        label = QLabel(text)
+        label.setWordWrap(True)
+
+        box = QDialogButtonBox()
+        remove_btn = box.addButton("Remove key", QDialogButtonBox.ButtonRole.DestructiveRole)
+        remove_btn.setEnabled(bool(self.state.bound_key))
+        box.addButton(QDialogButtonBox.StandardButton.Cancel)
+        box.rejected.connect(dlg.reject)
+        remove_btn.clicked.connect(lambda: dlg.done(2))
+
+        layout.addWidget(label)
+        layout.addWidget(box)
+        dlg.resize(480, 200)
+
+        captured = []
+
+        def on_captured(key):
+            captured.append(key)
+            dlg.accept()
+
+        def on_cancelled():
+            dlg.reject()
+
+        self.grabber.captured.connect(on_captured)
+        self.grabber.capture_cancelled.connect(on_cancelled)
+        try:
+            self.grabber.begin_capture()
+            dlg.show()
+            result = dlg.exec()
+        except Exception as e:
+            dlg.reject()
+            self._show_message(f"Cannot capture key:\n{e}")
+            result = 0
+        finally:
+            try:
+                self.grabber.captured.disconnect(on_captured)
+            except (TypeError, RuntimeError):
+                pass
+            try:
+                self.grabber.capture_cancelled.disconnect(on_cancelled)
+            except (TypeError, RuntimeError):
+                pass
+            self.grabber.end_capture()
+            dlg.deleteLater()
+
+        if captured:
+            return "key", captured[0]
+        if result == 2:
+            return "remove", None
+        return None, None
+
+    def _remove_hold_key(self):
+        if self.state.recording:
+            self._end_dictation()
+        with self.state.lock:
+            self.state.recording = False
+            self.state.key_pressed = False
+        self.state.bound_key = ""
+        self.config["hold_key"] = ""
+        self._persist_config()
+        self._refresh_activation()
+        self._show_message("Hold key removed.")
+
+    def _choose_hold_key(self):
+        action, key = self._capture_hold_key_dialog()
+        if action is None:
+            return
+        if action == "remove":
+            self._remove_hold_key()
+            return
+
+        if self.state.recording:
+            self._end_dictation()
+        with self.state.lock:
+            self.state.key_pressed = False
+
+        try:
+            if self._effective_enabled():
+                self.grabber.bind(key)
+            else:
+                self.grabber.validate(key)
+        except Exception as e:
+            self._show_message(f"Cannot bind {key!r}:\n{e}")
+            return
+
+        self.state.bound_key = key
+        self.config["hold_key"] = key
+        self._persist_config()
+        self._refresh_activation()
+        self._show_message(f"Hold key set to {key!r}.\nHold it to dictate.")
+
+    # -- command settings dialogs -----------------------------------------
+
+    def _choose_begin_cmd(self):
+        cmd, ok = QInputDialog.getText(
+            None,
+            "Dictation begin command",
+            "Full command to start/preload nerd-dictation.\n"
+            "Keep --suspend-on-start for fast warm mode (recommended); "
+            "without it the command runs on every key press.\n"
+            "This is passed to the shell, so you can use ~ and $HOME.",
+            text=self.state.begin_cmd,
+        )
+        if not ok:
+            return
+        cmd = cmd.strip() or recommended_begin_cmd()
+        self.state.begin_cmd = cmd
+        self.config["begin_cmd"] = cmd
+        self._persist_config()
+        self._stop_engine()
+        self._refresh_activation()
+        self._show_message(f"Begin command set to:\n{cmd}")
+
+    def _choose_resume_cmd(self):
+        cmd, ok = QInputDialog.getText(
+            None,
+            "Dictation resume command",
+            "Command run when the hold key is pressed in warm mode.\n"
+            "Default: nerd-dictation resume\n"
+            "This is passed to the shell, so you can use ~ and $HOME.",
+            text=self.state.resume_cmd,
+        )
+        if not ok:
+            return
+        cmd = cmd.strip() or DEFAULT_CONFIG["resume_cmd"]
+        self.state.resume_cmd = cmd
+        self.config["resume_cmd"] = cmd
+        self._persist_config()
+        self._show_message(f"Resume command set to:\n{cmd}")
+
+    def _choose_end_cmd(self):
+        fallback = DEFAULT_CONFIG["end_cmd"] if self._warm_mode() else nerd_dictation_command("end")
+        cmd, ok = QInputDialog.getText(
+            None,
+            "Dictation end command",
+            "Command run when the hold key is released.\n"
+            "Warm mode default: nerd-dictation suspend\n"
+            "Direct mode default: nerd-dictation end\n"
+            "This is passed to the shell, so you can use ~ and $HOME.",
+            text=self.state.end_cmd,
+        )
+        if not ok:
+            return
+        cmd = cmd.strip() or fallback
+        self.state.end_cmd = cmd
+        self.config["end_cmd"] = cmd
+        self._persist_config()
+        self._show_message(f"End command set to:\n{cmd}")
+
+    def _reset_recommended(self):
+        begin_cmd = recommended_begin_cmd()
+        self.config["begin_cmd"] = begin_cmd
+        self.config["resume_cmd"] = DEFAULT_CONFIG["resume_cmd"]
+        self.config["end_cmd"] = DEFAULT_CONFIG["end_cmd"]
+        self.state.begin_cmd = begin_cmd
+        self.state.resume_cmd = DEFAULT_CONFIG["resume_cmd"]
+        self.state.end_cmd = DEFAULT_CONFIG["end_cmd"]
+        self._persist_config()
+        self._stop_engine()
+        self._refresh_activation()
+        self._show_message("Dictation settings reset to recommended values.")
+
+    # -- cleanup ----------------------------------------------------------
+
+    def clean_up(self):
+        warm = self._warm_mode()
+        if self.state.recording:
+            if warm:
+                cmd = self.state.end_cmd.strip()
+                if cmd:
+                    try:
+                        subprocess.run(
+                            cmd,
+                            shell=True,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=5,
+                        )
+                        time.sleep(0.3)
+                    except Exception:
+                        pass
+            else:
+                cmd = self.state.end_cmd.strip() or nerd_dictation_command("end")
+                try:
+                    subprocess.run(
+                        cmd,
+                        shell=True,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=5,
+                    )
+                except Exception:
+                    pass
+            self.state.recording = False
+
+        self._warm_target = False
+        self._stop_warm_command()
+        self._stop_warm_daemon()
+        self._stop_direct_process()
+
+        for proc in list(self._end_procs):
+            if proc.state() != QProcess.ProcessState.NotRunning:
+                if not proc.waitForFinished(1000):
+                    proc.kill()
+                    proc.waitForFinished(300)
+        self._end_procs.clear()
+
+        if self.monitor is not None:
+            self.monitor.close()
+            self.monitor = None
+        if getattr(self, "grabber", None) is not None:
+            self.grabber.close()
+
+
+def main():
+    app = TrayApp(sys.argv)
+    try:
+        exit_code = app.exec()
+    finally:
+        app.clean_up()
+    sys.exit(exit_code)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Nerd Dictation Tray
+GenericName=Dictation Tray
+Comment=Hold-to-talk dictation launcher for nerd-dictation
+Exec=nerd-dictation-tray
+Icon=audio-input-microphone
+Terminal=false
+Categories=Utility;Accessibility;
+Keywords=dictation;speech;voice;nerd-dictation;vosk;
+StartupNotify=false
+X-GNOME-Autostart-enabled=true
