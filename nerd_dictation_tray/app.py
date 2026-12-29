@@ -15,15 +15,18 @@
 # Depends on: PyQt6, libXi, libX11 (standard on X11 systems)
 # No external icon file needed — a small icon is generated in code.
 
+import argparse
 import ctypes
 import ctypes.util
 import html
 import json
+import logging
 import os
 import re
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -42,16 +45,24 @@ from PyQt6.QtCore import (
     pyqtSignal,
 )
 from PyQt6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPixmap
+from PyQt6.QtNetwork import QLocalServer
 from PyQt6.QtWidgets import (
     QApplication,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
+    QFileDialog,
+    QFormLayout,
+    QHBoxLayout,
     QInputDialog,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMenu,
+    QMessageBox,
     QPlainTextEdit,
+    QPushButton,
     QSystemTrayIcon,
     QVBoxLayout,
 )
@@ -59,12 +70,25 @@ from PyQt6.QtWidgets import (
 try:
     from . import __version__
 except ImportError:  # Allow running app.py directly from a checkout.
-    __version__ = "0.1.4"
+    __version__ = "0.2.0"
 
 APP_NAME = "nerd-dictation-tray"
+logger = logging.getLogger(APP_NAME)
 _CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")
 CONFIG_PATH = Path(_CONFIG_HOME) / APP_NAME / "config.json"
 NERD_DICTATION_CONFIG_DIR = Path(_CONFIG_HOME) / "nerd-dictation"
+
+
+def _runtime_dir():
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime and Path(runtime).is_dir():
+        return Path(runtime)
+    return Path(tempfile.gettempdir())
+
+
+RUNTIME_DIR = _runtime_dir()
+LOCK_PATH = RUNTIME_DIR / f"{APP_NAME}-{os.getuid()}.lock"
+IPC_SOCKET_PATH = RUNTIME_DIR / f"{APP_NAME}-{os.getuid()}.sock"
 
 
 # ---------------------------------------------------------------------------
@@ -125,6 +149,118 @@ def detect_model_sample_rate(model_dir):
             if 8000 <= rate <= 48000:
                 return rate
     return 16000
+
+
+def basic_user_config_template():
+    template_path = Path(__file__).resolve().parent / "templates" / "nerd-dictation.py"
+    return template_path.read_text(encoding="utf-8")
+
+
+def _looks_like_model_dir(path):
+    try:
+        return (
+            (path / "conf" / "mfcc.conf").exists()
+            or (path / "am" / "final.mdl").exists()
+        )
+    except OSError:
+        return False
+
+
+def list_model_dirs():
+    """Return locally installed Vosk model directories, best/standard first."""
+    models = []
+    seen = set()
+
+    def add(path):
+        try:
+            resolved = str(path.resolve())
+        except OSError:
+            resolved = str(path)
+        if resolved in seen or not _looks_like_model_dir(path):
+            return
+        seen.add(resolved)
+        models.append(str(path))
+
+    default_dir = NERD_DICTATION_CONFIG_DIR / "model"
+    if _looks_like_model_dir(default_dir):
+        add(default_dir)
+
+    search_roots = (
+        NERD_DICTATION_CONFIG_DIR,
+        Path(_CONFIG_HOME) / "vosk-models",
+        Path("/usr/share/vosk-models"),
+    )
+    for root in search_roots:
+        try:
+            if not root.is_dir():
+                continue
+            for child in sorted(root.iterdir()):
+                if child.is_dir():
+                    add(child)
+        except OSError:
+            pass
+    return models
+
+
+def list_audio_sources():
+    """Return [(device_name, description)] from PulseAudio/PipeWire."""
+    try:
+        result = subprocess.run(
+            ["pactl", "list", "sources"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+    except Exception:
+        return []
+    if result.returncode != 0:
+        return []
+    sources = []
+    blocks = re.split(r"\n\s*Source #\d+\n", "\n" + result.stdout)
+    for block in blocks[1:]:
+        name_match = re.search(r"^\s*Name:\s*(.+)$", block, re.MULTILINE)
+        if not name_match:
+            continue
+        name = name_match.group(1).strip()
+        desc_match = re.search(r"^\s*Description:\s*(.+)$", block, re.MULTILINE)
+        description = desc_match.group(1).strip() if desc_match else name
+        sources.append((name, description))
+    return sources
+
+
+def _option_pattern(option):
+    return re.compile(
+        r'(?:(?<=\s)|^)' + re.escape(option)
+        + r'(?:=|\s+)(?:"[^"]*"|\'[^\']*\'|\S+)'
+    )
+
+
+def get_command_option(command, option):
+    match = _option_pattern(option).search(command or "")
+    if not match:
+        return ""
+    raw = match.group(0).strip()
+    try:
+        tokens = shlex.split(raw)
+    except ValueError:
+        tokens = raw.split()
+    if len(tokens) > 1:
+        return tokens[1]
+    if len(tokens) == 1 and tokens[0].startswith(option + "="):
+        return tokens[0][len(option) + 1:]
+    return ""
+
+
+def set_command_option(command, option, value):
+    """Set or remove a --option VALUE pair in a shell command string."""
+    command = (command or "").strip()
+    pattern = _option_pattern(option)
+    if value:
+        replacement = f"{option} {shlex.quote(value)}"
+        if pattern.search(command):
+            return pattern.sub(lambda _m: replacement, command, count=1)
+        return f"{command} {replacement}".strip()
+    return re.sub(r"\s{2,}", " ", pattern.sub("", command, count=1)).strip()
 
 
 def _python_has_vosk(python):
@@ -934,6 +1070,76 @@ class X11KeyGrabber(QObject):
 # Automatic pause while games / Wine / Proton / fullscreen apps are active
 # ---------------------------------------------------------------------------
 
+def window_match_fields(info):
+    wm_class = str(info.get("wm_class", ""))
+    process = str(info.get("process", ""))
+    fields = [wm_class, str(info.get("title", ""))]
+    fields.extend(wm_class.split())
+    for line in process.splitlines():
+        fields.append(line)
+    return [field for field in fields if field]
+
+
+def compile_auto_pause_patterns(patterns):
+    includes = []
+    excludes = []
+    for raw in patterns:
+        pattern = str(raw).strip()
+        if not pattern:
+            continue
+        is_exclude = pattern.startswith("!")
+        regex_text = pattern[1:].strip() if is_exclude else pattern
+        if not regex_text:
+            continue
+        try:
+            compiled = (pattern, re.compile(regex_text, re.IGNORECASE))
+        except re.error as e:
+            logger.warning("Ignoring invalid auto-pause pattern %r: %s", pattern, e)
+            continue
+        if is_exclude:
+            excludes.append(compiled)
+        else:
+            includes.append(compiled)
+    return includes, excludes
+
+
+def _regex_matches_any(regex, fields):
+    return any(regex.search(field) for field in fields)
+
+
+def classify_window_info(
+    info, includes, excludes, fullscreen=False, pause_fullscreen=True
+):
+    fields = window_match_fields(info)
+    reasons = []
+    excluded = any(_regex_matches_any(regex, fields) for _pattern, regex in excludes)
+    if not excluded:
+        for pattern, regex in includes:
+            if not _regex_matches_any(regex, fields):
+                continue
+            match = None
+            for field in fields:
+                match = regex.search(field)
+                if match:
+                    break
+            matched_text = ((match.group(0) if match else "") or pattern).strip()
+            if len(matched_text) > 40:
+                matched_text = matched_text[:37] + "..."
+            reasons.append(f"app match: {matched_text}")
+            break
+    if fullscreen and pause_fullscreen:
+        reasons.append("fullscreen window")
+    if not reasons:
+        return False, ""
+    label = (info.get("title") or info.get("wm_class") or "").strip()
+    if len(label) > 60:
+        label = label[:57] + "..."
+    reason = ", ".join(reasons)
+    if label:
+        reason += f" ({label})"
+    return True, reason
+
+
 class X11WindowMonitor(QObject):
     blocked_changed = pyqtSignal(bool, str)
 
@@ -958,37 +1164,10 @@ class X11WindowMonitor(QObject):
 
     @staticmethod
     def _match_fields(info):
-        wm_class = str(info.get("wm_class", ""))
-        process = str(info.get("process", ""))
-        fields = [wm_class, str(info.get("title", ""))]
-        fields.extend(wm_class.split())
-        for line in process.splitlines():
-            fields.append(line)
-        return [field for field in fields if field]
+        return window_match_fields(info)
 
     def set_rules(self, patterns, pause_fullscreen):
-        includes = []
-        excludes = []
-        for raw in patterns:
-            pattern = str(raw).strip()
-            if not pattern:
-                continue
-            is_exclude = pattern.startswith("!")
-            regex_text = pattern[1:].strip() if is_exclude else pattern
-            if not regex_text:
-                continue
-            try:
-                compiled = (pattern, re.compile(regex_text, re.IGNORECASE))
-            except re.error as e:
-                print(
-                    f"{APP_NAME}: ignoring invalid auto-pause pattern {pattern!r}: {e}",
-                    file=sys.stderr,
-                )
-                continue
-            if is_exclude:
-                excludes.append(compiled)
-            else:
-                includes.append(compiled)
+        includes, excludes = compile_auto_pause_patterns(patterns)
         self._compiled_patterns = includes
         self._excluded_patterns = excludes
         self._pause_fullscreen = bool(pause_fullscreen)
@@ -1264,42 +1443,16 @@ class X11WindowMonitor(QObject):
 
     @staticmethod
     def _pattern_matches_fields(regex, fields):
-        for field in fields:
-            if regex.search(field):
-                return True
-        return False
+        return _regex_matches_any(regex, fields)
 
     def classify(self, info, fullscreen=False):
-        fields = self._match_fields(info)
-        reasons = []
-        excluded = any(
-            self._pattern_matches_fields(regex, fields)
-            for _pattern, regex in self._excluded_patterns
+        return classify_window_info(
+            info,
+            self._compiled_patterns,
+            self._excluded_patterns,
+            fullscreen=fullscreen,
+            pause_fullscreen=self._pause_fullscreen,
         )
-        if not excluded:
-            for pattern, regex in self._compiled_patterns:
-                if self._pattern_matches_fields(regex, fields):
-                    match = None
-                    for field in fields:
-                        match = regex.search(field)
-                        if match:
-                            break
-                    matched_text = ((match.group(0) if match else "") or pattern).strip()
-                    if len(matched_text) > 40:
-                        matched_text = matched_text[:37] + "..."
-                    reasons.append(f"app match: {matched_text}")
-                    break
-        if fullscreen and self._pause_fullscreen:
-            reasons.append("fullscreen window")
-        if not reasons:
-            return False, ""
-        label = (info.get("title") or info.get("wm_class") or "").strip()
-        if len(label) > 60:
-            label = label[:57] + "..."
-        reason = ", ".join(reasons)
-        if label:
-            reason += f" ({label})"
-        return True, reason
 
     def check_now(self):
         if not self._dpy:
@@ -1488,13 +1641,12 @@ class TrayApp(QApplication):
         self.setApplicationDisplayName(APP_NAME)
         self.setQuitOnLastWindowClosed(False)
 
-        lock_dir = Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir())
-        lock_path = lock_dir / f"{APP_NAME}-{os.getuid()}.lock"
-        self._instance_lock = QLockFile(str(lock_path))
+        self._instance_lock = QLockFile(str(LOCK_PATH))
         self._instance_lock.setStaleLockTime(0)
         if not self._instance_lock.tryLock():
             print(f"{APP_NAME}: already running", file=sys.stderr)
             raise SystemExit(0)
+        logger.info("Starting %s v%s", APP_NAME, __version__)
 
         self.state = HoldState()
         self.config = load_config()
@@ -1527,6 +1679,8 @@ class TrayApp(QApplication):
         self._begin_expected_exit = False
         self._end_procs = set()
         self._status_dialog = None
+        self._ipc_server = None
+        self._pending_quit_signal = None
 
         try:
             self.grabber = X11KeyGrabber(self)
@@ -1559,6 +1713,10 @@ class TrayApp(QApplication):
         self.menu.addAction("Edit auto-pause patterns…").triggered.connect(self._edit_auto_pause_patterns)
         self.menu.addSeparator()
         self.menu.addAction("Set hold key…").triggered.connect(self._choose_hold_key)
+        self.menu.addAction("Model and microphone…").triggered.connect(self._choose_model_microphone)
+        self.menu.addAction("Install basic dictation config…").triggered.connect(
+            self._install_basic_dictation_config
+        )
         self.menu.addAction("Set begin command…").triggered.connect(self._choose_begin_cmd)
         self.menu.addAction("Set resume command…").triggered.connect(self._choose_resume_cmd)
         self.menu.addAction("Set end command…").triggered.connect(self._choose_end_cmd)
@@ -1580,7 +1738,20 @@ class TrayApp(QApplication):
             self.monitor.blocked_changed.connect(self._on_auto_block_changed)
             self.monitor.start()
         except Exception as e:
-            print(f"{APP_NAME}: auto-pause monitor unavailable: {e}", file=sys.stderr)
+            logger.error("Auto-pause monitor unavailable: %s", e)
+
+        self._start_ipc_server()
+        self._signal_timer = QTimer(self)
+        self._signal_timer.setInterval(200)
+        self._signal_timer.timeout.connect(self._check_pending_quit_signal)
+        self._signal_timer.start()
+        self._prev_signal_handlers = {}
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            try:
+                self._prev_signal_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, self._on_unix_signal)
+            except (ValueError, OSError):
+                pass
 
         self.state.bound_key = self.config.get("hold_key", "").strip()
         self._refresh_activation()
@@ -1592,6 +1763,115 @@ class TrayApp(QApplication):
             save_config(self.config)
         except OSError as e:
             self._show_message(f"Could not save configuration:\n{e}")
+
+    # -- IPC / CLI / signal handling --------------------------------------
+
+    def _start_ipc_server(self):
+        try:
+            QLocalServer.removeServer(str(IPC_SOCKET_PATH))
+        except Exception:
+            pass
+        server = QLocalServer(self)
+        server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
+        if not server.listen(str(IPC_SOCKET_PATH)):
+            logger.warning(
+                "Could not start IPC server at %s: %s",
+                IPC_SOCKET_PATH,
+                server.errorString(),
+            )
+            return
+        self._ipc_server = server
+        server.newConnection.connect(self._on_ipc_new_connection)
+        logger.info("IPC server listening at %s", IPC_SOCKET_PATH)
+
+    def _stop_ipc_server(self):
+        if self._ipc_server is not None:
+            self._ipc_server.close()
+            self._ipc_server = None
+        try:
+            QLocalServer.removeServer(str(IPC_SOCKET_PATH))
+        except Exception:
+            pass
+
+    def _on_ipc_new_connection(self):
+        if self._ipc_server is None:
+            return
+        while self._ipc_server.hasPendingConnections():
+            sock = self._ipc_server.nextPendingConnection()
+            sock._ndt_buffer = b""
+            sock.readyRead.connect(lambda s=sock: self._on_ipc_ready_read(s))
+            sock.disconnected.connect(lambda s=sock: s.deleteLater())
+            if sock.bytesAvailable():
+                self._on_ipc_ready_read(sock)
+
+    def _on_ipc_ready_read(self, sock):
+        try:
+            sock._ndt_buffer += bytes(sock.readAll())
+        except RuntimeError:
+            return
+        if b"\n" not in sock._ndt_buffer:
+            return
+        line, rest = sock._ndt_buffer.split(b"\n", 1)
+        sock._ndt_buffer = rest
+        command = line.decode("utf-8", "replace").strip().lower()
+        logger.info("IPC command received: %s", command)
+        try:
+            response = self._handle_ipc_command(command)
+        except Exception as e:
+            logger.exception("IPC command failed")
+            response = {"ok": False, "message": f"Internal error: {e}"}
+        payload = (json.dumps(response) + "\n").encode("utf-8")
+        sock.write(payload)
+        sock.flush()
+        sock.disconnectFromServer()
+        if command == "exit":
+            QTimer.singleShot(100, self.quit)
+
+    def _handle_ipc_command(self, command):
+        if command in ("begin", "resume"):
+            if not self._effective_enabled():
+                if not self.config.get("enabled", True):
+                    reason = "Dictation is disabled."
+                else:
+                    reason = f"Dictation is auto-paused: {self._auto_block_reason}"
+                return {"ok": False, "message": reason}
+            with self.state.lock:
+                if self.state.recording:
+                    return {"ok": True, "message": "Dictation is already active."}
+            self._start_dictation()
+            with self.state.lock:
+                recording = self.state.recording
+            if recording:
+                return {"ok": True, "message": "Dictation started."}
+            if self._warm_mode() and self._daemon_loading and not self._daemon_ready:
+                return {"ok": False, "message": "Dictation engine is still loading."}
+            return {"ok": False, "message": "Could not start dictation."}
+        if command in ("end", "suspend"):
+            with self.state.lock:
+                recording = self.state.recording
+            if not recording:
+                return {"ok": True, "message": "Dictation is not active."}
+            self._end_dictation()
+            return {"ok": True, "message": "Dictation ended."}
+        if command == "toggle":
+            with self.state.lock:
+                recording = self.state.recording
+            return self._handle_ipc_command("end" if recording else "begin")
+        if command == "status":
+            return {"ok": True, "message": self._status_text()}
+        if command == "exit":
+            return {"ok": True, "message": "Exiting."}
+        return {"ok": False, "message": f"Unknown command: {command}"}
+
+    def _on_unix_signal(self, signum, _frame):
+        self._pending_quit_signal = signum
+
+    def _check_pending_quit_signal(self):
+        if self._pending_quit_signal is not None:
+            signum = self._pending_quit_signal
+            self._pending_quit_signal = None
+            logger.info("Received signal %s, shutting down", signum)
+            self.quit()
 
     def _warm_mode(self):
         return "--suspend-on-start" in self.state.begin_cmd
@@ -1924,6 +2204,7 @@ class TrayApp(QApplication):
         was_effective = self._effective_enabled()
         self._auto_blocked = blocked
         self._auto_block_reason = reason
+        logger.info("Auto-pause changed: blocked=%s reason=%s", blocked, reason)
         now_effective = self._effective_enabled()
         self._refresh_activation()
         if was_effective != now_effective and self.config.get("enabled", True):
@@ -2079,6 +2360,7 @@ class TrayApp(QApplication):
             return
         self._daemon_ready = True
         self._daemon_loading = False
+        logger.info("Dictation engine ready")
         self._daemon_check_timer.stop()
         self._warm_phase = "idle"
         self._warm_applied = False
@@ -2122,6 +2404,10 @@ class TrayApp(QApplication):
             self.state.key_pressed = False
         if was_recording:
             self._update_ui()
+        if expected:
+            logger.info("Dictation engine stopped")
+        else:
+            logger.warning("Dictation engine exited unexpectedly with code %s", exit_code)
         if not expected and self._effective_enabled():
             detail = ""
             if stderr_tail:
@@ -2412,7 +2698,7 @@ class TrayApp(QApplication):
         if exit_code != 0:
             self._show_message(f"Dictation end command exited with code {exit_code}.")
 
-    def _status_markdown(self):
+    def _status_info(self):
         state = self.state
         with state.lock:
             key_pressed = state.key_pressed
@@ -2446,6 +2732,33 @@ class TrayApp(QApplication):
         else:
             engine = "Direct — cold start on each key press"
 
+        model_dir = get_command_option(state.begin_cmd, "--vosk-model-dir")
+        if not model_dir:
+            detected = detect_model_dir()
+            model_dir = str(detected) if detected else "(nerd-dictation default)"
+        microphone = (
+            get_command_option(state.begin_cmd, "--pulse-device-name")
+            or "(system default)"
+        )
+        return {
+            "key_pressed": key_pressed,
+            "recording": recording,
+            "enabled": enabled,
+            "auto_pause": auto_pause,
+            "auto_fullscreen": auto_fullscreen,
+            "app_patterns": app_patterns,
+            "auto_paused": auto_paused,
+            "status_text": status_text,
+            "status_color": status_color,
+            "engine": engine,
+            "model_dir": model_dir,
+            "microphone": microphone,
+        }
+
+    def _status_markdown(self):
+        info = self._status_info()
+        state = self.state
+
         def yes_no(value):
             return "Yes" if value else "No"
 
@@ -2453,8 +2766,8 @@ class TrayApp(QApplication):
             return "`" + (text or "(empty)").replace("`", "\\`") + "`"
 
         status_value = (
-            f"<span style='color:{status_color}; font-weight:700;'>"
-            f"● {html.escape(status_text)}</span>"
+            f"<span style='color:{info['status_color']}; font-weight:700;'>"
+            f"● {html.escape(info['status_text'])}</span>"
         )
         return "\n".join([
             f"## {APP_NAME} status",
@@ -2464,21 +2777,45 @@ class TrayApp(QApplication):
             "### State",
             f"- **Status:** {status_value}",
             f"- **Hold key:** {md_code(state.bound_key) if state.bound_key else '*(none)*'}",
-            f"- **Key held:** {yes_no(key_pressed)}",
-            f"- **Dictation running:** {yes_no(recording)}",
-            f"- **Enabled (manual):** {yes_no(enabled)}",
+            f"- **Key held:** {yes_no(info['key_pressed'])}",
+            f"- **Dictation running:** {yes_no(info['recording'])}",
+            f"- **Enabled (manual):** {yes_no(info['enabled'])}",
             "",
             "### Auto-pause",
-            f"- **Currently paused:** {html.escape(self._auto_block_reason) if auto_paused else 'No'}",
-            f"- **Auto-pause for listed apps:** {yes_no(auto_pause)}",
-            f"- **Auto-pause fullscreen windows:** {yes_no(auto_fullscreen)}",
-            f"- **Listed app patterns:** {len(app_patterns)} configured",
+            f"- **Currently paused:** {html.escape(self._auto_block_reason) if info['auto_paused'] else 'No'}",
+            f"- **Auto-pause for listed apps:** {yes_no(info['auto_pause'])}",
+            f"- **Auto-pause fullscreen windows:** {yes_no(info['auto_fullscreen'])}",
+            f"- **Listed app patterns:** {len(info['app_patterns'])} configured",
             "",
             "### Engine",
-            f"- **Mode:** {html.escape(engine)}",
+            f"- **Mode:** {html.escape(info['engine'])}",
+            f"- **Model directory:** {md_code(info['model_dir'])}",
+            f"- **Microphone:** {md_code(info['microphone'])}",
             f"- **Begin command:** {md_code(state.begin_cmd)}",
             f"- **Resume command:** {md_code(state.resume_cmd)}",
             f"- **End command:** {md_code(state.end_cmd)}",
+        ])
+
+    def _status_text(self):
+        info = self._status_info()
+        state = self.state
+        return "\n".join([
+            f"Version: {__version__}",
+            f"Status: {info['status_text']}",
+            f"Hold key: {state.bound_key or '(none)'}",
+            f"Key held: {'Yes' if info['key_pressed'] else 'No'}",
+            f"Dictation running: {'Yes' if info['recording'] else 'No'}",
+            f"Enabled: {'Yes' if info['enabled'] else 'No'}",
+            f"Auto-paused: {self._auto_block_reason if info['auto_paused'] else 'No'}",
+            f"Auto-pause listed apps: {'Yes' if info['auto_pause'] else 'No'}",
+            f"Auto-pause fullscreen: {'Yes' if info['auto_fullscreen'] else 'No'}",
+            f"Auto-pause patterns: {len(info['app_patterns'])} configured",
+            f"Mode: {info['engine']}",
+            f"Model directory: {info['model_dir']}",
+            f"Microphone: {info['microphone']}",
+            f"Begin command: {state.begin_cmd}",
+            f"Resume command: {state.resume_cmd}",
+            f"End command: {state.end_cmd}",
         ])
 
     def _show_status(self):
@@ -2633,6 +2970,153 @@ class TrayApp(QApplication):
 
     # -- command settings dialogs -----------------------------------------
 
+    def _choose_model_microphone(self):
+        current_model_option = get_command_option(self.state.begin_cmd, "--vosk-model-dir")
+        detected_model = detect_model_dir()
+        initial_model = current_model_option or (str(detected_model) if detected_model else "")
+        initial_mic = get_command_option(self.state.begin_cmd, "--pulse-device-name")
+
+        dlg = QDialog()
+        dlg.setWindowTitle("Model and microphone")
+        layout = QVBoxLayout(dlg)
+        form = QFormLayout()
+
+        model_combo = QComboBox()
+        model_combo.setEditable(True)
+        for model_path in list_model_dirs():
+            model_combo.addItem(model_path, model_path)
+        model_index = model_combo.findData(initial_model)
+        if model_index >= 0:
+            model_combo.setCurrentIndex(model_index)
+        else:
+            model_combo.setEditText(initial_model)
+        browse_btn = QPushButton("Browse…")
+        browse_btn.clicked.connect(
+            lambda: self._browse_model_dir(dlg, model_combo)
+        )
+        model_row = QHBoxLayout()
+        model_row.addWidget(model_combo, 1)
+        model_row.addWidget(browse_btn)
+        form.addRow("Model directory:", model_row)
+
+        mic_combo = QComboBox()
+        mic_combo.addItem("System default", "")
+        for name, description in list_audio_sources():
+            if description and description != name:
+                mic_combo.addItem(f"{description} — {name}", name)
+            else:
+                mic_combo.addItem(name, name)
+        mic_index = mic_combo.findData(initial_mic)
+        if mic_index < 0 and initial_mic:
+            mic_combo.addItem(f"{initial_mic} (current)", initial_mic)
+            mic_index = mic_combo.count() - 1
+        if mic_index >= 0:
+            mic_combo.setCurrentIndex(mic_index)
+        form.addRow("Microphone:", mic_combo)
+
+        layout.addLayout(form)
+        note = QLabel(
+            "Model directory can be left empty to let nerd-dictation use its "
+            "default model. Changes update the begin command and restart the "
+            "dictation engine. A selected model directory must be a Vosk model "
+            "containing conf/mfcc.conf or am/final.mdl."
+        )
+        note.setWordWrap(True)
+        layout.addWidget(note)
+
+        def on_accept():
+            model_text = model_combo.currentText().strip()
+            if model_text:
+                model_path = Path(model_text).expanduser()
+                if not _looks_like_model_dir(model_path):
+                    QMessageBox.warning(
+                        dlg,
+                        "Model directory",
+                        f"{model_text!r} does not look like a Vosk model directory.\n"
+                        "Expected conf/mfcc.conf or am/final.mdl inside it.",
+                    )
+                    return
+            dlg.accept()
+
+        box = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        box.accepted.connect(on_accept)
+        box.rejected.connect(dlg.reject)
+        layout.addWidget(box)
+        dlg.resize(620, 260)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        model_text = model_combo.currentText().strip()
+        new_model = str(Path(model_text).expanduser()) if model_text else ""
+        new_mic = mic_combo.currentData() or ""
+        new_cmd = self.state.begin_cmd
+        if new_model != initial_model:
+            new_cmd = set_command_option(new_cmd, "--vosk-model-dir", new_model)
+        if new_mic != initial_mic:
+            new_cmd = set_command_option(new_cmd, "--pulse-device-name", new_mic)
+        if new_cmd == self.state.begin_cmd:
+            return
+        self.state.begin_cmd = new_cmd
+        self.config["begin_cmd"] = new_cmd
+        self._persist_config()
+        self._stop_engine()
+        self._refresh_activation()
+        self._show_message("Model and microphone settings updated.", 2500)
+
+    @staticmethod
+    def _browse_model_dir(parent, combo):
+        start_dir = combo.currentText().strip()
+        if not start_dir or not Path(start_dir).expanduser().is_dir():
+            detected = detect_model_dir()
+            start_dir = str(detected) if detected else str(Path.home())
+        chosen = QFileDialog.getExistingDirectory(
+            parent, "Select Vosk model directory", start_dir
+        )
+        if chosen:
+            combo.setEditText(chosen)
+
+    def _install_basic_dictation_config(self):
+        target = NERD_DICTATION_CONFIG_DIR / "nerd-dictation.py"
+        try:
+            template = basic_user_config_template()
+        except OSError as e:
+            self._show_message(f"Could not load bundled config template:\n{e}")
+            return
+        if target.exists():
+            reply = QMessageBox.question(
+                None,
+                "Basic dictation config",
+                f"{target} already exists.\n\n"
+                "Replace it with the basic config and keep a backup?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+            backup = target.with_name(
+                target.name + time.strftime(".bak-%Y%m%d-%H%M%S")
+            )
+            try:
+                backup.write_text(target.read_text(encoding="utf-8"), encoding="utf-8")
+            except OSError as e:
+                self._show_message(f"Could not back up existing config:\n{e}")
+                return
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(template, encoding="utf-8")
+        except OSError as e:
+            self._show_message(f"Could not write basic config:\n{e}")
+            return
+        if self._daemon_proc is not None and self._daemon_ready:
+            self._send_daemon_signal(signal.SIGHUP)
+        logger.info("Installed basic nerd-dictation config at %s", target)
+        self._show_message(
+            f"Basic nerd-dictation config installed:\n{target}",
+            3000,
+        )
+
     def _choose_begin_cmd(self):
         cmd, ok = QInputDialog.getText(
             None,
@@ -2747,6 +3231,14 @@ class TrayApp(QApplication):
                     proc.waitForFinished(300)
         self._end_procs.clear()
 
+        if getattr(self, "_signal_timer", None) is not None:
+            self._signal_timer.stop()
+        for sig, handler in getattr(self, "_prev_signal_handlers", {}).items():
+            try:
+                signal.signal(sig, handler)
+            except (ValueError, OSError):
+                pass
+        self._stop_ipc_server()
         if self.monitor is not None:
             self.monitor.close()
             self.monitor = None
@@ -2755,10 +3247,137 @@ class TrayApp(QApplication):
         if getattr(self, "_instance_lock", None) is not None:
             self._instance_lock.unlock()
             self._instance_lock = None
+        logger.info("Shutdown complete")
+
+
+def build_arg_parser():
+    parser = argparse.ArgumentParser(
+        prog=APP_NAME,
+        description=(
+            "X11 system tray hold-to-talk dictation launcher for nerd-dictation. "
+            "Run without command flags to start the tray; command flags are sent "
+            "to the running instance over a local socket."
+        ),
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
+    parser.add_argument(
+        "-l",
+        "--log-level",
+        type=str.upper,
+        choices=("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"),
+        default="WARNING",
+        help="Set logging level (default: WARNING)",
+    )
+    commands = parser.add_mutually_exclusive_group()
+    commands.add_argument(
+        "--begin",
+        action="store_true",
+        help="Start dictation in the running instance",
+    )
+    commands.add_argument(
+        "--end",
+        action="store_true",
+        help="End active dictation in the running instance",
+    )
+    commands.add_argument(
+        "--toggle",
+        action="store_true",
+        help="Toggle dictation in the running instance",
+    )
+    commands.add_argument(
+        "--suspend",
+        action="store_true",
+        help="Suspend active dictation (alias for --end)",
+    )
+    commands.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume dictation (alias for --begin)",
+    )
+    commands.add_argument(
+        "--status",
+        action="store_true",
+        help="Print live status from the running instance",
+    )
+    commands.add_argument(
+        "--exit",
+        action="store_true",
+        help="Ask the running instance to exit",
+    )
+    return parser
+
+
+def _cli_command_from_args(args):
+    if args.begin or args.resume:
+        return "begin"
+    if args.end or args.suspend:
+        return "end"
+    if args.toggle:
+        return "toggle"
+    if args.status:
+        return "status"
+    if args.exit:
+        return "exit"
+    return None
+
+
+def send_ipc_command(command, timeout=3.0):
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        sock.connect(str(IPC_SOCKET_PATH))
+    except OSError:
+        sock.close()
+        return None
+    try:
+        sock.sendall((command + "\n").encode("utf-8"))
+        chunks = []
+        while True:
+            try:
+                data = sock.recv(65536)
+            except socket.timeout:
+                break
+            if not data:
+                break
+            chunks.append(data)
+    finally:
+        sock.close()
+    raw = b"".join(chunks).decode("utf-8", "replace").strip()
+    if not raw:
+        return {"ok": False, "message": "No response from the running instance."}
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return {"ok": False, "message": raw}
 
 
 def main():
-    app = TrayApp(sys.argv)
+    parser = build_arg_parser()
+    args = parser.parse_args()
+    logging.basicConfig(
+        level=getattr(logging, args.log_level),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    command = _cli_command_from_args(args)
+    if command is not None:
+        response = send_ipc_command(command)
+        if response is None:
+            print(f"{APP_NAME}: not running", file=sys.stderr)
+            sys.exit(1)
+        message = response.get("message", "")
+        if response.get("ok"):
+            if message:
+                print(message)
+            sys.exit(0)
+        if message:
+            print(f"{APP_NAME}: {message}", file=sys.stderr)
+        sys.exit(1)
+
+    app = TrayApp([sys.argv[0]])
     try:
         exit_code = app.exec()
     finally:

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nerd-dictation-tray"
-version = "0.1.4"
+version = "0.2.0"
 description = "Push-to-talk X11 system tray front-end for nerd-dictation with offline Vosk speech-to-text, warm model loading, and auto-pause for fullscreen windows, games, etc."
 readme = "README.md"
 license = "MIT"
@@ -12,7 +12,7 @@ license-files = ["LICENSE"]
 authors = [
     { name = "CHUBB", email = "32309840+brokechubb@users.noreply.github.com" },
 ]
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 keywords = [
     "dictation",
     "speech-to-text",
@@ -34,6 +34,11 @@ dependencies = [
     "PyQt6>=6.4",
 ]
 
+[project.optional-dependencies]
+test = [
+    "pytest>=7",
+]
+
 [project.urls]
 Homepage = "https://github.com/brokechubb/nerd-dictation-tray"
 Repository = "https://github.com/brokechubb/nerd-dictation-tray"
@@ -44,3 +49,7 @@ nerd-dictation-tray = "nerd_dictation_tray.app:main"
 
 [tool.setuptools.packages.find]
 include = ["nerd_dictation_tray*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+nerd_dictation_tray = ["templates/*"]

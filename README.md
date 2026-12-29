@@ -72,14 +72,18 @@ available model directory and launches nerd-dictation in warm suspended mode
   - Advanced case-insensitive regex patterns and `!` exclusions are supported.
   - App patterns are disabled by default; optional Steam/Proton/Wine example patterns are available in the pattern editor and below.
 - **Live status window:** Markdown-formatted status with color-coded state, version, engine info, and commands that updates while open.
+- **Model and microphone settings:** pick an installed Vosk model directory (or browse for one) and choose a PulseAudio/PipeWire source from a dropdown.
+- **Basic dictation config included:** bundle a ready-to-use nerd-dictation post-processing config for punctuation, symbols, Enter/Tab/Backspace, and common capitalization fixes; install it from the tray menu.
+- **CLI control:** send `--begin`, `--end`, `--toggle`, `--status`, `--exit`, etc. to the running tray via a local socket.
 - **Configurable commands:** customize the start, resume, and end/suspend commands.
+- **Logging and graceful shutdown:** configurable `--log-level`, clean handling of `SIGINT`/`SIGTERM`/`SIGHUP`.
 - **No external icon assets:** icons are rendered in code at multiple sizes.
 
 ## Requirements
 
 - Linux with an **X11** session (XInput2 is required).
   - **Wayland is not supported** (the tray needs X11 global key monitoring and window introspection). Use an Xorg/X11 session.
-- Python 3.9 or newer.
+- Python 3.10 or newer.
 - [PyQt6](https://pypi.org/project/PyQt6/)
 - System libraries: `libX11`, `libXi`
 - [nerd-dictation](https://github.com/ideasman42/nerd-dictation) in `PATH` (or at `~/bin/nerd-dictation`) with the `vosk` Python package installed.
@@ -162,14 +166,40 @@ The hotkey is monitored passively via XInput2 raw events, so the key event still
 - **Configure auto-pause apps…** — choose from a checklist of currently open applications.
 - **Edit auto-pause patterns…** — advanced regex pattern editor; prefix a line with `!` to exclude an app.
 - **Set hold key…** — capture a key or key combination.
+- **Model and microphone…** — choose a Vosk model directory and a PulseAudio/PipeWire microphone source.
+- **Install basic dictation config…** — install the bundled nerd-dictation user config at `~/.config/nerd-dictation/nerd-dictation.py` (backs up an existing file first).
 - **Set begin command…** — command used to preload/start nerd-dictation. Keep `--suspend-on-start` for warm mode; without it the app falls back to direct begin/end mode.
 - **Set resume command…** — command used to resume the warm engine.
 - **Set end command…** — command used to suspend/end dictation.
 - **Reset to recommended settings** — restore the recommended nerd-dictation commands.
-- **Status** — Markdown-formatted status dialog.
+- **Status** — live Markdown-formatted status dialog.
 - **Quit** — exit the tray.
 
 Left-clicking the tray icon does nothing; use right-click for the menu.
+
+### Command-line control
+
+A running instance listens on a per-user local socket. Send commands from a terminal or a desktop shortcut:
+
+```sh
+nerd-dictation-tray --begin      # start dictation
+nerd-dictation-tray --end        # end active dictation
+nerd-dictation-tray --toggle     # toggle dictation
+nerd-dictation-tray --resume     # alias for --begin
+nerd-dictation-tray --suspend    # alias for --end
+nerd-dictation-tray --status     # print live status
+nerd-dictation-tray --exit       # ask the running tray to quit
+```
+
+Other options:
+
+```sh
+nerd-dictation-tray --version
+nerd-dictation-tray --help
+nerd-dictation-tray --log-level DEBUG
+```
+
+The tray must already be running for command flags. Normal startup uses the single-instance lock; duplicate launches exit without starting a second tray.
 
 ## Configuration
 
@@ -224,6 +254,25 @@ Example patterns for detecting running Steam/Proton/Wine games are **not enabled
 
 The open-application checklist stores exact patterns for selected apps and adds exclusions when unchecking an app already covered by a broad pattern.
 
+### Basic nerd-dictation user config
+
+A ready-to-use nerd-dictation post-processing script is bundled at
+`nerd_dictation_tray/templates/nerd-dictation.py`. Install it to
+`~/.config/nerd-dictation/nerd-dictation.py` from the tray menu
+(**Install basic dictation config…**) or manually:
+
+```sh
+mkdir -p ~/.config/nerd-dictation
+cp nerd_dictation_tray/templates/nerd-dictation.py \
+   ~/.config/nerd-dictation/nerd-dictation.py
+```
+
+It handles spoken punctuation (`comma`, `period`, `question mark`, …),
+symbols (`slash`, `at sign`, `underscore`, brackets, quotes, …), Enter/Tab/
+Backspace, spacing cleanup, and common capitalization (`i` → `I`, `api` →
+`API`, `linux` → `Linux`). You can edit the installed file freely to add
+your own replacements.
+
 ### Python / Vosk environment
 
 `nerd-dictation` is a Python script that imports `vosk`. Its shebang (`#!/usr/bin/env python3`) may point at a Python that does not have `vosk` installed. On startup the tray searches `python3`, `python`, and pyenv interpreters for one that can import `vosk`, and uses that interpreter with the nerd-dictation script. If you use a custom Python environment, set the begin command accordingly.
@@ -240,9 +289,14 @@ cp contrib/nerd-dictation-tray.desktop ~/.config/autostart/
 ## Development
 
 ```sh
+python3 -m pip install ".[test]"
+python3 -m pytest
 python3 -m py_compile nerd_dictation_tray/app.py
 python3 -m nerd_dictation_tray
 ```
+
+GitHub Actions runs the test suite and builds the wheel on pushes and pull
+requests (`.github/workflows/ci.yml`).
 
 ## License
 
