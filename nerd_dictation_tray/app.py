@@ -17,9 +17,11 @@
 
 import argparse
 import ast
+import contextlib
 import ctypes
 import ctypes.util
 import html
+import io
 import json
 import logging
 import math
@@ -59,6 +61,7 @@ from PyQt6.QtGui import (
 from PyQt6.QtNetwork import QLocalServer
 from PyQt6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -66,7 +69,6 @@ from PyQt6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
-    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -75,6 +77,7 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QSlider,
     QSystemTrayIcon,
     QTabWidget,
     QVBoxLayout,
@@ -84,7 +87,7 @@ from PyQt6.QtWidgets import (
 try:
     from . import __version__
 except ImportError:  # Allow running app.py directly from a checkout.
-    __version__ = "0.3.0"
+    __version__ = "0.4.0"
 
 APP_NAME = "nerd-dictation-tray"
 logger = logging.getLogger(APP_NAME)
@@ -451,6 +454,70 @@ def list_audio_sources():
     return sources
 
 
+def _pactl_command(args, timeout=3):
+    try:
+        result = subprocess.run(
+            ["pactl", *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except Exception as e:
+        return None, str(e)
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        return None, detail or f"pactl exited with code {result.returncode}"
+    return result.stdout, ""
+
+
+def get_source_volume_percent(source_name):
+    source = source_name or "@DEFAULT_SOURCE@"
+    output, error = _pactl_command(["get-source-volume", source])
+    if output is None:
+        return None, error
+    match = re.search(r"/\s*(\d+)%", output) or re.search(r"(\d+)%", output)
+    if not match:
+        return None, "Could not parse source volume output"
+    return int(match.group(1)), ""
+
+
+def get_source_mute(source_name):
+    source = source_name or "@DEFAULT_SOURCE@"
+    output, error = _pactl_command(["get-source-mute", source])
+    if output is None:
+        return None, error
+    match = re.search(r"Mute:\s*(yes|no)", output, re.IGNORECASE)
+    if not match:
+        return None, "Could not parse source mute output"
+    return match.group(1).lower() == "yes", ""
+
+
+def get_source_audio_status(source_name):
+    percent, error = get_source_volume_percent(source_name)
+    if percent is None:
+        return None, None, error
+    muted, mute_error = get_source_mute(source_name)
+    return percent, muted, mute_error if muted is None else ""
+
+
+def set_source_audio(source_name, percent=None, muted=None):
+    source = source_name or "@DEFAULT_SOURCE@"
+    if percent is not None:
+        value = max(0, min(150, int(round(percent))))
+        output, error = _pactl_command(
+            ["set-source-volume", source, f"{value}%"]
+        )
+        if output is None:
+            return False, error
+    if muted is not None:
+        output, error = _pactl_command(
+            ["set-source-mute", source, "1" if muted else "0"]
+        )
+        if output is None:
+            return False, error
+    return True, ""
+
+
 def _configured_microphone():
     config = load_config()
     return get_command_option(config.get("begin_cmd", ""), "--pulse-device-name")
@@ -497,13 +564,14 @@ def _wav_levels(path):
     return seconds, peak, rms
 
 
-def run_audio_test(seconds=3.0):
+def run_audio_test(seconds=3.0, microphone=None):
     """Record a short WAV from the configured source for diagnostics."""
     try:
         seconds = max(0.5, min(float(seconds), 30.0))
     except (TypeError, ValueError):
         seconds = 3.0
-    microphone = _configured_microphone()
+    if microphone is None:
+        microphone = _configured_microphone()
     output = Path(tempfile.gettempdir()) / f"{APP_NAME}-mic-test.wav"
     cmd = [
         "parec",
@@ -2040,21 +2108,8 @@ class TrayApp(QApplication):
         self.enabled_action = self.menu.addAction("Enabled")
         self.enabled_action.setCheckable(True)
         self.enabled_action.triggered.connect(self._on_enable_action)
-        self.auto_pause_action = self.menu.addAction("Auto-pause for listed apps")
-        self.auto_pause_action.setCheckable(True)
-        self.auto_pause_action.triggered.connect(self._on_auto_pause_action)
-        self.auto_pause_fullscreen_action = self.menu.addAction("Auto-pause fullscreen windows")
-        self.auto_pause_fullscreen_action.setCheckable(True)
-        self.auto_pause_fullscreen_action.triggered.connect(self._on_auto_pause_fullscreen_action)
-        self.menu.addAction("Configure auto-pause apps…").triggered.connect(self._choose_auto_pause_apps)
-        self.menu.addAction("Edit auto-pause patterns…").triggered.connect(self._edit_auto_pause_patterns)
         self.menu.addSeparator()
-        self.menu.addAction("Set hold key…").triggered.connect(self._choose_hold_key)
         self.menu.addAction("Settings…").triggered.connect(self._open_settings)
-        self.menu.addAction("Set begin command…").triggered.connect(self._choose_begin_cmd)
-        self.menu.addAction("Set resume command…").triggered.connect(self._choose_resume_cmd)
-        self.menu.addAction("Set end command…").triggered.connect(self._choose_end_cmd)
-        self.menu.addAction("Reset to recommended settings").triggered.connect(self._reset_recommended)
         self.menu.addSeparator()
         self.menu.addAction("Status").triggered.connect(self._show_status)
         self.menu.addSeparator()
@@ -2268,17 +2323,15 @@ class TrayApp(QApplication):
             self.enabled_action.setText("Enabled")
             self.enabled_action.setChecked(bool(self.config.get("enabled", True)))
             self.enabled_action.setEnabled(True)
-        self.auto_pause_action.setChecked(bool(self.config.get("auto_pause", True)))
-        self.auto_pause_fullscreen_action.setChecked(
-            bool(self.config.get("auto_pause_fullscreen", True))
-        )
 
     # -- enable / disable / auto-pause ------------------------------------
 
     def _refresh_activation(self):
         should_grab = self._effective_enabled() and bool(self.state.bound_key)
         if should_grab:
-            if not self.grabber.is_bound():
+            binding = getattr(self.grabber, "_binding", None)
+            bound_key = binding.get("keystring") if isinstance(binding, dict) else ""
+            if not self.grabber.is_bound() or bound_key != self.state.bound_key:
                 try:
                     self.grabber.bind(self.state.bound_key)
                 except Exception as e:
@@ -2308,21 +2361,6 @@ class TrayApp(QApplication):
         self._persist_config()
         self._refresh_activation()
         self._show_message("Dictation enabled." if checked else "Dictation disabled.", 2000)
-
-    def _on_auto_pause_action(self, checked):
-        self.config["auto_pause"] = bool(checked)
-        self._persist_config()
-        self._refresh_activation()
-
-    def _on_auto_pause_fullscreen_action(self, checked):
-        self.config["auto_pause_fullscreen"] = bool(checked)
-        self._persist_config()
-        if self.monitor is not None:
-            self.monitor.set_rules(
-                self.config.get("auto_pause_apps", DEFAULT_AUTO_PAUSE_APPS),
-                self.config.get("auto_pause_fullscreen", True),
-            )
-        self._refresh_activation()
 
     @staticmethod
     def _pattern_matches(regex, fields):
@@ -3322,46 +3360,6 @@ class TrayApp(QApplication):
             return "remove", None
         return None, None
 
-    def _remove_hold_key(self):
-        if self.state.recording:
-            self._end_dictation()
-        with self.state.lock:
-            self.state.recording = False
-            self.state.key_pressed = False
-        self.state.bound_key = ""
-        self.config["hold_key"] = ""
-        self._persist_config()
-        self._refresh_activation()
-        self._show_message("Hold key removed.")
-
-    def _choose_hold_key(self):
-        action, key = self._capture_hold_key_dialog()
-        if action is None:
-            return
-        if action == "remove":
-            self._remove_hold_key()
-            return
-
-        if self.state.recording:
-            self._end_dictation()
-        with self.state.lock:
-            self.state.key_pressed = False
-
-        try:
-            if self._effective_enabled():
-                self.grabber.bind(key)
-            else:
-                self.grabber.validate(key)
-        except Exception as e:
-            self._show_message(f"Cannot bind {key!r}:\n{e}")
-            return
-
-        self.state.bound_key = key
-        self.config["hold_key"] = key
-        self._persist_config()
-        self._refresh_activation()
-        self._show_message(f"Hold key set to {key!r}.\nHold it to dictate.")
-
     # -- command settings dialogs -----------------------------------------
 
     def _open_settings(self):
@@ -3373,6 +3371,14 @@ class TrayApp(QApplication):
         )
         initial_mic = get_command_option(self.state.begin_cmd, "--pulse-device-name")
         initial_cmd = self.state.begin_cmd
+        initial_hold_key = self.state.bound_key
+        initial_resume_cmd = self.state.resume_cmd
+        initial_end_cmd = self.state.end_cmd
+        initial_enabled = bool(self.config.get("enabled", True))
+        initial_auto_pause = bool(self.config.get("auto_pause", True))
+        initial_auto_pause_fullscreen = bool(
+            self.config.get("auto_pause_fullscreen", True)
+        )
         config_path = dictation_config_path()
         try:
             template_text = basic_user_config_template()
@@ -3406,7 +3412,60 @@ class TrayApp(QApplication):
         tabs = QTabWidget()
         layout.addWidget(tabs)
 
-        # --- Model and microphone tab
+        # --- General tab
+        general_tab = QWidget()
+        general_layout = QVBoxLayout(general_tab)
+        general_form = QFormLayout()
+        enabled_check = QCheckBox("Enable dictation")
+        enabled_check.setChecked(initial_enabled)
+        general_form.addRow("", enabled_check)
+
+        hold_key_state = {"value": initial_hold_key}
+        hold_row = QHBoxLayout()
+        hold_key_label = QLabel(initial_hold_key or "(none)")
+        capture_key_btn = QPushButton("Set hold key…")
+        hold_row.addWidget(hold_key_label, 1)
+        hold_row.addWidget(capture_key_btn)
+        general_form.addRow("Hold key:", hold_row)
+
+        def capture_hold_key():
+            action, key = self._capture_hold_key_dialog()
+            if action is None:
+                return
+            hold_key_state["value"] = "" if action == "remove" else key
+            hold_key_label.setText(hold_key_state["value"] or "(none)")
+
+        capture_key_btn.clicked.connect(capture_hold_key)
+
+        auto_pause_check = QCheckBox("Pause while a listed app is active")
+        auto_pause_check.setChecked(initial_auto_pause)
+        auto_pause_full_check = QCheckBox(
+            "Pause while a fullscreen window is active"
+        )
+        auto_pause_full_check.setChecked(initial_auto_pause_fullscreen)
+        general_form.addRow("Auto-pause:", auto_pause_check)
+        general_form.addRow("", auto_pause_full_check)
+        general_layout.addLayout(general_form)
+
+        auto_buttons = QHBoxLayout()
+        apps_btn = QPushButton("Configure auto-pause apps…")
+        patterns_btn = QPushButton("Edit auto-pause patterns…")
+        apps_btn.clicked.connect(self._choose_auto_pause_apps)
+        patterns_btn.clicked.connect(self._edit_auto_pause_patterns)
+        auto_buttons.addWidget(apps_btn)
+        auto_buttons.addWidget(patterns_btn)
+        auto_buttons.addStretch(1)
+        general_layout.addLayout(auto_buttons)
+        general_note = QLabel(
+            "Hold key capture opens a key recorder dialog. Auto-pause app and "
+            "pattern editors apply their changes immediately."
+        )
+        general_note.setWordWrap(True)
+        general_layout.addWidget(general_note)
+        general_layout.addStretch(1)
+        tabs.addTab(general_tab, "General")
+
+        # --- Model and audio tab
         model_tab = QWidget()
         model_layout = QVBoxLayout(model_tab)
         model_form = QFormLayout()
@@ -3427,29 +3486,138 @@ class TrayApp(QApplication):
         model_form.addRow("Model directory:", model_row)
 
         mic_combo = QComboBox()
-        mic_combo.addItem("System default", "")
-        for name, description in list_audio_sources():
-            if description and description != name:
-                mic_combo.addItem(f"{description} — {name}", name)
+
+        def populate_mic_combo(selected):
+            mic_combo.blockSignals(True)
+            mic_combo.clear()
+            mic_combo.addItem("System default", "")
+            for name, description in list_audio_sources():
+                if description and description != name:
+                    mic_combo.addItem(f"{description} — {name}", name)
+                else:
+                    mic_combo.addItem(name, name)
+            index = mic_combo.findData(selected)
+            if index < 0 and selected:
+                mic_combo.addItem(f"{selected} (current)", selected)
+                index = mic_combo.count() - 1
+            if index >= 0:
+                mic_combo.setCurrentIndex(index)
             else:
-                mic_combo.addItem(name, name)
-        mic_index = mic_combo.findData(initial_mic)
-        if mic_index < 0 and initial_mic:
-            mic_combo.addItem(f"{initial_mic} (current)", initial_mic)
-            mic_index = mic_combo.count() - 1
-        if mic_index >= 0:
-            mic_combo.setCurrentIndex(mic_index)
+                mic_combo.setCurrentIndex(0)
+            mic_combo.blockSignals(False)
+
+        populate_mic_combo(initial_mic)
         model_form.addRow("Microphone:", mic_combo)
+
+        volume_row = QHBoxLayout()
+        volume_slider = QSlider(Qt.Orientation.Horizontal)
+        volume_slider.setRange(0, 100)
+        volume_slider.setSingleStep(1)
+        volume_label = QLabel("—")
+        volume_label.setMinimumWidth(44)
+        mute_check = QCheckBox("Mute")
+        volume_row.addWidget(volume_slider, 1)
+        volume_row.addWidget(volume_label)
+        volume_row.addWidget(mute_check)
+        model_form.addRow("Input volume:", volume_row)
+
+        volume_help = QLabel()
+        volume_help.setWordWrap(True)
+        volume_state = {"initial_percent": None, "initial_muted": False}
+
+        def refresh_volume_controls():
+            source = mic_combo.currentData() or ""
+            percent, muted, error = get_source_audio_status(source)
+            volume_state["initial_percent"] = percent
+            volume_state["initial_muted"] = bool(muted) if muted is not None else False
+            if percent is None:
+                volume_slider.blockSignals(True)
+                volume_slider.setValue(0)
+                volume_slider.blockSignals(False)
+                volume_slider.setEnabled(False)
+                mute_check.setEnabled(False)
+                mute_check.blockSignals(True)
+                mute_check.setChecked(False)
+                mute_check.blockSignals(False)
+                volume_label.setText("n/a")
+                volume_help.setText(
+                    "Input volume unavailable: "
+                    + (error or "pactl could not read the source")
+                )
+                return
+            volume_slider.blockSignals(True)
+            volume_slider.setValue(percent)
+            volume_slider.blockSignals(False)
+            volume_label.setText(f"{percent}%")
+            volume_slider.setEnabled(True)
+            mute_check.setEnabled(muted is not None)
+            mute_check.blockSignals(True)
+            mute_check.setChecked(bool(muted))
+            mute_check.blockSignals(False)
+            volume_help.setText(
+                "Input volume adjusts the PulseAudio/PipeWire source gain used "
+                "by dictation. The USB hardware capture gain is separate "
+                "(for example: alsamixer -c 0)."
+            )
+
+        volume_slider.valueChanged.connect(
+            lambda value: volume_label.setText(f"{value}%")
+        )
+        mic_combo.currentIndexChanged.connect(
+            lambda _index: refresh_volume_controls()
+        )
         model_layout.addLayout(model_form)
+        model_layout.addWidget(volume_help)
+
+        audio_buttons = QHBoxLayout()
+        refresh_mics_btn = QPushButton("Refresh sources")
+        test_mic_btn = QPushButton("Test microphone (3 s)")
+        audio_buttons.addWidget(refresh_mics_btn)
+        audio_buttons.addWidget(test_mic_btn)
+        audio_buttons.addStretch(1)
+        model_layout.addLayout(audio_buttons)
+
+        def refresh_sources():
+            selected = mic_combo.currentData() or ""
+            populate_mic_combo(selected)
+            refresh_volume_controls()
+
+        refresh_mics_btn.clicked.connect(refresh_sources)
+
+        def test_microphone():
+            source = mic_combo.currentData() or ""
+            output = io.StringIO()
+            errors = io.StringIO()
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                with contextlib.redirect_stdout(output), contextlib.redirect_stderr(
+                    errors
+                ):
+                    code = run_audio_test(3.0, microphone=source)
+            finally:
+                QApplication.restoreOverrideCursor()
+            text = (output.getvalue() + errors.getvalue()).strip()
+            if code == 0:
+                QMessageBox.information(
+                    dlg, "Microphone test", text or "Microphone test finished."
+                )
+            else:
+                QMessageBox.warning(
+                    dlg, "Microphone test", text or "Microphone test failed."
+                )
+
+        test_mic_btn.clicked.connect(test_microphone)
 
         model_note = QLabel(
-            "Choose the Vosk model and PulseAudio/PipeWire microphone. "
-            "Changing either updates the begin command and restarts the dictation engine."
+            "Model/microphone changes update the begin command and restart the "
+            "dictation engine. Input volume and mute changes are applied to the "
+            "selected PulseAudio/PipeWire source when you press OK."
         )
         model_note.setWordWrap(True)
         model_layout.addWidget(model_note)
         model_layout.addStretch(1)
-        tabs.addTab(model_tab, "Model && microphone")
+        refresh_volume_controls()
+        tabs.addTab(model_tab, "Model && audio")
 
         # --- Vosk tuning tab
         tuning_tab = QWidget()
@@ -3618,6 +3786,40 @@ class TrayApp(QApplication):
             model_combo.lineEdit().editingFinished.connect(refresh_tuning_fields)
         refresh_tuning_fields()
 
+        # --- Commands tab
+        commands_tab = QWidget()
+        commands_layout = QVBoxLayout(commands_tab)
+        commands_form = QFormLayout()
+        begin_edit = QLineEdit(initial_cmd)
+        resume_edit = QLineEdit(initial_resume_cmd)
+        end_edit = QLineEdit(initial_end_cmd)
+        commands_form.addRow("Begin command:", begin_edit)
+        commands_form.addRow("Resume command:", resume_edit)
+        commands_form.addRow("End / suspend command:", end_edit)
+        commands_layout.addLayout(commands_form)
+        reset_commands_btn = QPushButton("Reset commands to recommended")
+        commands_layout.addWidget(reset_commands_btn)
+        commands_note = QLabel(
+            "Commands are passed to a shell, so ~ and $HOME work. Keep "
+            "--suspend-on-start in the begin command for warm-engine mode; "
+            "without it the tray cold-starts/ends on each key press."
+        )
+        commands_note.setWordWrap(True)
+        commands_layout.addWidget(commands_note)
+        commands_layout.addStretch(1)
+        tabs.addTab(commands_tab, "Commands")
+
+        def reset_commands():
+            begin_edit.setText(recommended_begin_cmd())
+            resume_edit.setText(DEFAULT_CONFIG["resume_cmd"])
+            end_edit.setText(
+                DEFAULT_CONFIG["end_cmd"]
+                if "--suspend-on-start" in recommended_begin_cmd()
+                else nerd_dictation_command("end")
+            )
+
+        reset_commands_btn.clicked.connect(reset_commands)
+
         box = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
@@ -3658,15 +3860,87 @@ class TrayApp(QApplication):
                 abs(new_tuning[key] - float(old_tuning.get(key, default))) > 1e-9
                 for key, default in VOSK_ENDPOINT_DEFAULTS
             )
-            if tuning_changed:
-                if model_path is None or not (model_path / "conf" / "model.conf").is_file():
+            if tuning_changed and (
+                model_path is None
+                or not (model_path / "conf" / "model.conf").is_file()
+            ):
+                QMessageBox.warning(
+                    dlg,
+                    "Vosk tuning",
+                    "Cannot apply Vosk endpoint tuning because the selected model "
+                    "has no conf/model.conf file.",
+                )
+                tabs.setCurrentWidget(tuning_tab)
+                return
+
+            new_hold_key = hold_key_state["value"].strip()
+            hold_key_changed = new_hold_key != initial_hold_key
+            if hold_key_changed and new_hold_key:
+                try:
+                    self.grabber.validate(new_hold_key)
+                except Exception as e:
                     QMessageBox.warning(
                         dlg,
-                        "Vosk tuning",
-                        "Cannot apply Vosk endpoint tuning because the selected model "
-                        "has no conf/model.conf file.",
+                        "Hold key",
+                        f"Cannot bind {new_hold_key!r}:\n{e}",
                     )
-                    tabs.setCurrentWidget(tuning_tab)
+                    tabs.setCurrentWidget(general_tab)
+                    return
+
+            new_begin_cmd = begin_edit.text().strip() or recommended_begin_cmd()
+            new_resume_cmd = (
+                resume_edit.text().strip() or DEFAULT_CONFIG["resume_cmd"]
+            )
+            warm_new_begin = "--suspend-on-start" in new_begin_cmd
+            new_end_cmd = end_edit.text().strip() or (
+                DEFAULT_CONFIG["end_cmd"]
+                if warm_new_begin
+                else nerd_dictation_command("end")
+            )
+            final_begin_cmd = new_begin_cmd
+            if new_model != initial_model_normalized:
+                final_begin_cmd = set_command_option(
+                    final_begin_cmd, "--vosk-model-dir", new_model
+                )
+            if new_mic != initial_mic:
+                final_begin_cmd = set_command_option(
+                    final_begin_cmd, "--pulse-device-name", new_mic
+                )
+            begin_changed = final_begin_cmd != initial_cmd
+            resume_changed = new_resume_cmd != initial_resume_cmd
+            end_changed = new_end_cmd != initial_end_cmd
+            enabled_changed = enabled_check.isChecked() != initial_enabled
+            auto_pause_changed = (
+                auto_pause_check.isChecked() != initial_auto_pause
+            )
+            auto_pause_full_changed = (
+                auto_pause_full_check.isChecked() != initial_auto_pause_fullscreen
+            )
+
+            volume_available = (
+                volume_slider.isEnabled()
+                and volume_state["initial_percent"] is not None
+            )
+            new_volume = int(volume_slider.value()) if volume_available else None
+            new_muted = (
+                bool(mute_check.isChecked()) if mute_check.isEnabled() else None
+            )
+            volume_changed = volume_available and (
+                new_volume != volume_state["initial_percent"]
+                or (
+                    new_muted is not None
+                    and new_muted != volume_state["initial_muted"]
+                )
+            )
+            if volume_changed:
+                ok, error = set_source_audio(new_mic, new_volume, new_muted)
+                if not ok:
+                    QMessageBox.warning(
+                        dlg,
+                        "Input volume",
+                        f"Could not set microphone input volume:\n{error}",
+                    )
+                    tabs.setCurrentWidget(model_tab)
                     return
 
             tuning_backup = None
@@ -3695,25 +3969,66 @@ class TrayApp(QApplication):
                     tabs.setCurrentWidget(config_tab)
                     return
 
-            new_cmd = initial_cmd
-            if new_model != initial_model_normalized:
-                new_cmd = set_command_option(new_cmd, "--vosk-model-dir", new_model)
-            if new_mic != initial_mic:
-                new_cmd = set_command_option(
-                    new_cmd, "--pulse-device-name", new_mic
+            if hold_key_changed and self.state.recording:
+                self._end_dictation()
+            config_dirty = False
+            if enabled_changed:
+                self.config["enabled"] = enabled_check.isChecked()
+                config_dirty = True
+            if auto_pause_changed:
+                self.config["auto_pause"] = auto_pause_check.isChecked()
+                config_dirty = True
+            if auto_pause_full_changed:
+                self.config["auto_pause_fullscreen"] = (
+                    auto_pause_full_check.isChecked()
                 )
-            cmd_changed = new_cmd != self.state.begin_cmd
-            if cmd_changed:
-                self.state.begin_cmd = new_cmd
-                self.config["begin_cmd"] = new_cmd
+                config_dirty = True
+            if hold_key_changed:
+                with self.state.lock:
+                    self.state.key_pressed = False
+                self.state.bound_key = new_hold_key
+                self.config["hold_key"] = new_hold_key
+                config_dirty = True
+            if begin_changed:
+                self.state.begin_cmd = final_begin_cmd
+                self.config["begin_cmd"] = final_begin_cmd
+                config_dirty = True
+            if resume_changed:
+                self.state.resume_cmd = new_resume_cmd
+                self.config["resume_cmd"] = new_resume_cmd
+                config_dirty = True
+            if end_changed:
+                self.state.end_cmd = new_end_cmd
+                self.config["end_cmd"] = new_end_cmd
+                config_dirty = True
+            if config_dirty:
                 self._persist_config()
+            if auto_pause_full_changed and self.monitor is not None:
+                self.monitor.set_rules(
+                    self.config.get("auto_pause_apps", DEFAULT_AUTO_PAUSE_APPS),
+                    self.config.get("auto_pause_fullscreen", True),
+                )
 
-            engine_restart = cmd_changed or tuning_changed
+            engine_restart = begin_changed or tuning_changed
+            activation_changed = (
+                enabled_changed
+                or hold_key_changed
+                or auto_pause_changed
+                or auto_pause_full_changed
+            )
             if engine_restart:
                 self._stop_engine()
                 self._refresh_activation()
-            elif config_changed and self._daemon_proc is not None and self._daemon_ready:
-                self._send_daemon_signal(signal.SIGHUP)
+            elif activation_changed:
+                self._refresh_activation()
+            config_reloaded = False
+            if (
+                config_changed
+                and not engine_restart
+                and self._daemon_proc is not None
+                and self._daemon_ready
+            ):
+                config_reloaded = self._send_daemon_signal(signal.SIGHUP)
 
             messages = ["Settings saved."]
             if tuning_backup:
@@ -3725,7 +4040,7 @@ class TrayApp(QApplication):
                 )
             if engine_restart:
                 messages.append("Dictation engine restarted.")
-            elif config_changed and self._daemon_proc is not None and self._daemon_ready:
+            elif config_reloaded:
                 messages.append("Dictation config reloaded.")
             logger.info("Settings updated")
             self._show_message("\n".join(messages), 4000)
@@ -3747,75 +4062,6 @@ class TrayApp(QApplication):
         )
         if chosen:
             combo.setEditText(chosen)
-
-    def _choose_begin_cmd(self):
-        cmd, ok = QInputDialog.getText(
-            None,
-            "Dictation begin command",
-            "Full command to start/preload nerd-dictation.\n"
-            "Keep --suspend-on-start for fast warm mode (recommended); "
-            "without it the command runs on every key press.\n"
-            "This is passed to the shell, so you can use ~ and $HOME.",
-            text=self.state.begin_cmd,
-        )
-        if not ok:
-            return
-        cmd = cmd.strip() or recommended_begin_cmd()
-        self.state.begin_cmd = cmd
-        self.config["begin_cmd"] = cmd
-        self._persist_config()
-        self._stop_engine()
-        self._refresh_activation()
-        self._show_message(f"Begin command set to:\n{cmd}")
-
-    def _choose_resume_cmd(self):
-        cmd, ok = QInputDialog.getText(
-            None,
-            "Dictation resume command",
-            "Command run when the hold key is pressed in warm mode.\n"
-            "Default: nerd-dictation resume\n"
-            "This is passed to the shell, so you can use ~ and $HOME.",
-            text=self.state.resume_cmd,
-        )
-        if not ok:
-            return
-        cmd = cmd.strip() or DEFAULT_CONFIG["resume_cmd"]
-        self.state.resume_cmd = cmd
-        self.config["resume_cmd"] = cmd
-        self._persist_config()
-        self._show_message(f"Resume command set to:\n{cmd}")
-
-    def _choose_end_cmd(self):
-        fallback = DEFAULT_CONFIG["end_cmd"] if self._warm_mode() else nerd_dictation_command("end")
-        cmd, ok = QInputDialog.getText(
-            None,
-            "Dictation end command",
-            "Command run when the hold key is released.\n"
-            "Warm mode default: nerd-dictation suspend\n"
-            "Direct mode default: nerd-dictation end\n"
-            "This is passed to the shell, so you can use ~ and $HOME.",
-            text=self.state.end_cmd,
-        )
-        if not ok:
-            return
-        cmd = cmd.strip() or fallback
-        self.state.end_cmd = cmd
-        self.config["end_cmd"] = cmd
-        self._persist_config()
-        self._show_message(f"End command set to:\n{cmd}")
-
-    def _reset_recommended(self):
-        begin_cmd = recommended_begin_cmd()
-        self.config["begin_cmd"] = begin_cmd
-        self.config["resume_cmd"] = DEFAULT_CONFIG["resume_cmd"]
-        self.config["end_cmd"] = DEFAULT_CONFIG["end_cmd"]
-        self.state.begin_cmd = begin_cmd
-        self.state.resume_cmd = DEFAULT_CONFIG["resume_cmd"]
-        self.state.end_cmd = DEFAULT_CONFIG["end_cmd"]
-        self._persist_config()
-        self._stop_engine()
-        self._refresh_activation()
-        self._show_message("Dictation settings reset to recommended values.")
 
     # -- cleanup ----------------------------------------------------------
 

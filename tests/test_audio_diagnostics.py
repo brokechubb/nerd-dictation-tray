@@ -46,3 +46,60 @@ def test_format_audio_sources_no_sources(monkeypatch):
     monkeypatch.setattr(app, "_configured_microphone", lambda: "")
     text = app.format_audio_sources()
     assert "no sources found" in text
+
+
+def test_source_audio_status_parses_volume_and_mute(monkeypatch):
+    def fake(args, timeout=3):
+        if args[0] == "get-source-volume":
+            return (
+                "Volume: front-left: 53084 /  81% / -5.49 dB\n"
+                "        balance 0.00\n",
+                "",
+            )
+        if args[0] == "get-source-mute":
+            return "Mute: no\n", ""
+        raise AssertionError(args)
+
+    monkeypatch.setattr(app, "_pactl_command", fake)
+    percent, muted, error = app.get_source_audio_status("")
+    assert percent == 81
+    assert muted is False
+    assert error == ""
+
+
+def test_set_source_audio_sets_volume_and_mute(monkeypatch):
+    calls = []
+
+    def fake(args, timeout=3):
+        calls.append(args)
+        return "", ""
+
+    monkeypatch.setattr(app, "_pactl_command", fake)
+    ok, error = app.set_source_audio("mic_name", 65, True)
+    assert ok and error == ""
+    assert calls[0][0] == "set-source-volume"
+    assert calls[0][1].startswith("mic_name")
+    assert calls[0][2] == "65%"
+    assert calls[1][0] == "set-source-mute"
+    assert calls[1][1].startswith("mic_name")
+    assert calls[1][2] == "1"
+
+    calls.clear()
+    ok, error = app.set_source_audio("", 80, False)
+    assert ok and error == ""
+    assert calls[0][1].startswith("@DEFAULT_SOURCE@")
+    assert calls[1][1].startswith("@DEFAULT_SOURCE@")
+    assert calls[1][2] == "0"
+
+
+def test_source_audio_status_handles_pactl_failure(monkeypatch):
+    monkeypatch.setattr(
+        app, "_pactl_command", lambda args, timeout=3: (None, "pactl missing")
+    )
+    percent, muted, error = app.get_source_audio_status("mic")
+    assert percent is None
+    assert muted is None
+    assert "pactl missing" in error
+    ok, error = app.set_source_audio("mic", 50, False)
+    assert not ok
+    assert "pactl missing" in error

@@ -72,10 +72,12 @@ available model directory and launches nerd-dictation in warm suspended mode
   - Advanced case-insensitive regex patterns and `!` exclusions are supported.
   - App patterns are disabled by default; optional Steam/Proton/Wine example patterns are available in the pattern editor and below.
 - **Live status window:** Markdown-formatted status with color-coded state, version, engine info, and commands that updates while open.
-- **Settings dialog:** a tabbed settings window for:
-  - **Model & microphone:** pick an installed Vosk model directory (or browse for one) and choose a PulseAudio/PipeWire source from a dropdown.
+- **Settings dialog:** a tabbed settings window containing all configuration:
+  - **General:** enable dictation, change the hold key, toggle auto-pause for listed apps/fullscreen windows, and open the auto-pause app/pattern editors.
+  - **Model & audio:** pick an installed Vosk model directory (or browse for one), choose a PulseAudio/PipeWire source, adjust input volume and mute, refresh sources, and run a microphone test.
   - **Vosk tuning:** inspect and edit the selected model's endpoint trailing-silence thresholds, with stock/responsive presets, backups, and automatic engine restart.
   - **Dictation config:** edit the nerd-dictation user config (`~/.config/nerd-dictation/nerd-dictation.py`) in a code editor with Python syntax validation, `nerd_dictation_process` check, backups, template reload, and live reload of the running engine.
+  - **Commands:** edit/reset the begin, resume, and end/suspend commands.
 - **Basic dictation config included:** bundle a ready-to-use nerd-dictation post-processing config for punctuation, symbols, phrase-based Enter/Tab/Backspace/Space, and common capitalization fixes; install or restore it from Settings.
 - **Audio diagnostics:** `--list-mics` lists PulseAudio/PipeWire sources and marks the configured microphone; `--test-mic [SECONDS]` records a short WAV and reports signal levels.
 - **CLI control:** send `--begin`, `--end`, `--toggle`, `--status`, `--exit`, etc. to the running tray via a local socket.
@@ -156,7 +158,7 @@ python3 -m nerd_dictation_tray
 
 1. Start `nerd-dictation-tray`.
 2. Right-click the tray icon.
-3. Choose **Set hold key…** and press the key or key combination to use.
+3. Open **Settings… → General**, choose **Set hold key…**, and press the key or key combination to use.
 4. Wait for the blue loading waveform to return to the idle icon (the model is loaded once).
 5. Hold the key, speak, and release it.
 
@@ -164,22 +166,21 @@ The hotkey is monitored passively via XInput2 raw events, so the key event still
 
 ### Tray menu
 
-- **Enabled** — manually enable or disable dictation.
-- **Auto-pause for listed apps** — enable/disable app-based auto-pause.
-- **Auto-pause fullscreen windows** — pause when the active window is fullscreen.
-- **Configure auto-pause apps…** — choose from a checklist of currently open applications.
-- **Edit auto-pause patterns…** — advanced regex pattern editor; prefix a line with `!` to exclude an app.
-- **Set hold key…** — capture a key or key combination.
-- **Settings…** — tabbed configuration window:
-  - **Model & microphone:** choose a Vosk model directory and a PulseAudio/PipeWire microphone source.
+- **Enabled** — quick toggle to enable or disable dictation.
+- **Settings…** — all configuration:
+  - **General:** enabled checkbox, hold key capture, auto-pause toggles, and buttons for **Configure auto-pause apps…** and **Edit auto-pause patterns…**.
+  - **Model & audio:** choose a Vosk model directory and PulseAudio/PipeWire microphone source; adjust input volume (0–100%), mute, refresh sources, and run **Test microphone (3 s)**.
   - **Vosk tuning:** edit the selected model's endpoint trailing-silence thresholds (rule 2/3/4), load stock defaults or the responsive preset (0.25/0.25/0.3 s), reload from disk, and apply with a timestamped backup of `conf/model.conf`. Changing values restarts the dictation engine.
   - **Dictation config:** edit `~/.config/nerd-dictation/nerd-dictation.py`; Save validates Python syntax and the required `nerd_dictation_process(text)` function, backs up the old file, and reloads a running engine. You can also reload from disk or load the bundled basic template (saves on OK).
-- **Set begin command…** — command used to preload/start nerd-dictation. Keep `--suspend-on-start` for warm mode; without it the app falls back to direct begin/end mode.
-- **Set resume command…** — command used to resume the warm engine.
-- **Set end command…** — command used to suspend/end dictation.
-- **Reset to recommended settings** — restore the recommended nerd-dictation commands.
+  - **Commands:** edit the begin/resume/end commands or reset them to recommended values. Keep `--suspend-on-start` in the begin command for warm mode.
 - **Status** — live Markdown-formatted status dialog.
 - **Quit** — exit the tray.
+
+### Microphone input volume
+
+The **Input volume** slider and **Mute** checkbox in **Settings… → Model & audio** control the PulseAudio/PipeWire source volume used by dictation (via `pactl`). This is the same software source volume shown in `pavucontrol`’s **Input Devices** tab; `wpctl set-volume @DEFAULT_AUDIO_SOURCE@ 0.90` works too.
+
+Some USB microphones such as the HyperX SoloCast also expose a separate hardware capture gain in ALSA. That is adjusted with `alsamixer -c 0` (or `amixer -c 0 sset Mic 78%`) and is independent of the PipeWire source volume. If a volume slider in `pavucontrol` appears not to change the hardware level, check **Input Devices** rather than **Output Devices**, and check the card’s ALSA `Mic` capture control.
 
 Left-clicking the tray icon does nothing; use right-click for the menu.
 
@@ -328,7 +329,7 @@ nerd-dictation while it is still typing.
 
 ### Model selection
 
-The **Settings… → Model & microphone** tab lists Vosk models found in
+The **Settings… → Model & audio** tab lists Vosk models found in
 `~/.config/nerd-dictation/model`, `~/.config/vosk-models/`, and
 `/usr/share/vosk-models/`. Current English Vosk models from the
 [Vosk model list](https://alphacephei.com/vosk/models):
@@ -371,21 +372,22 @@ cp contrib/nerd-dictation-tray.desktop ~/.config/autostart/
   short WAV and check peak/RMS levels. Play it with
   `paplay /tmp/nerd-dictation-tray-mic-test.wav`. If the level is very low,
   check mute/input volume or pick a different source in **Settings… →
-  Model & microphone**.
+  Model & audio**.
 - **No text while a game/fullscreen app is active:** auto-pause is probably
-  working. Disable **Auto-pause fullscreen windows** or review the patterns
-  in **Edit auto-pause patterns…**.
+  working. Disable **Pause while a fullscreen window is active** or review
+  the patterns in **Settings… → General → Edit auto-pause patterns…**.
 - **Hotkey triggers an application shortcut:** the hold key is monitored
   passively but still reaches the focused app. Choose a less common key
-  such as `F9`, `Pause`, or `<Shift>F1` in **Set hold key…**.
+  such as `F9`, `Pause`, or `<Shift>F1` in **Settings… → General → Set hold
+  key…**.
 - **Wayland:** not supported; use an X11/Xorg session.
 - **Results feel slow or sentences split too often:** open **Settings… →
   Vosk tuning** to review the trailing-silence values (use **Stock defaults**
   to undo aggressive tuning), or try the smaller/faster model if startup is
   slow.
-- **Custom start command issues:** **Reset to recommended settings** in the
-  tray menu restores the built-in commands. Keep `--suspend-on-start` for
-  warm-engine mode.
+- **Custom start command issues:** **Settings… → Commands → Reset commands
+  to recommended** restores the built-in commands. Keep
+  `--suspend-on-start` for warm-engine mode.
 
 ## Related projects
 
