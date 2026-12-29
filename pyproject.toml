@@ -8,6 +8,9 @@ version = "0.1.0"
 description = "X11 system tray push-to-talk dictation launcher for nerd-dictation"
 readme = "README.md"
 license = { text = "MIT" }
+authors = [
+    { name = "CHUBB", email = "32309840+brokechubb@users.noreply.github.com" },
+]
 requires-python = ">=3.9"
 keywords = [
     "dictation",
@@ -30,6 +33,11 @@ classifiers = [
 dependencies = [
     "PyQt6>=6.4",
 ]
+
+[project.urls]
+Homepage = "https://github.com/brokechubb/nerd-dictation-tray"
+Repository = "https://github.com/brokechubb/nerd-dictation-tray"
+Issues = "https://github.com/brokechubb/nerd-dictation-tray/issues"
 
 [project.scripts]
 nerd-dictation-tray = "nerd_dictation_tray.app:main"
