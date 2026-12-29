@@ -47,6 +47,11 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
 )
 
+try:
+    from . import __version__
+except ImportError:  # Allow running app.py directly from a checkout.
+    __version__ = "0.1.2"
+
 APP_NAME = "nerd-dictation-tray"
 _CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")
 CONFIG_PATH = Path(_CONFIG_HOME) / APP_NAME / "config.json"
@@ -2397,7 +2402,7 @@ class TrayApp(QApplication):
             return
         dlg = QDialog()
         self._status_dialog = dlg
-        dlg.setWindowTitle(f"{APP_NAME} status")
+        dlg.setWindowTitle(f"{APP_NAME} v{__version__} status")
         layout = QVBoxLayout(dlg)
         layout.setContentsMargins(18, 16, 18, 14)
         layout.setSpacing(12)
@@ -2446,6 +2451,8 @@ class TrayApp(QApplication):
         )
         markdown = "\n".join([
             f"## {APP_NAME} status",
+            "",
+            f"**Version:** v{__version__}",
             "",
             "### State",
             f"- **Status:** {status_value}",
