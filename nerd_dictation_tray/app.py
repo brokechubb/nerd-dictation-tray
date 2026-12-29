@@ -26,6 +26,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -1940,7 +1941,7 @@ class TrayApp(QApplication):
         if b"nerd-dictation" in cmdline:
             return True
         # Fall back to the cookie PID (covers renamed/custom script paths).
-        for cookie in (Path("/tmp/nerd-dictation.cookie"),):
+        for cookie in (Path(tempfile.gettempdir()) / "nerd-dictation.cookie",):
             try:
                 if int(cookie.read_text().strip()) == pid:
                     return True

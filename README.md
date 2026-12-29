@@ -179,7 +179,7 @@ Example:
 
 ```json
 {
-  "hold_key": "<Shift>F1",
+  "hold_key": "F9",
   "enabled": true,
   "auto_pause": true,
   "auto_pause_fullscreen": true,
