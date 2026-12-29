@@ -73,21 +73,38 @@ available model directory and launches nerd-dictation in warm suspended mode
 
 ## Requirements
 
-- Linux with an **X11** session (XInput2 is required; native Wayland is not supported).
+- Linux with an **X11** session (XInput2 is required).
+  - **Wayland is not supported** (the tray needs X11 global key monitoring and window introspection). Use an Xorg/X11 session.
 - Python 3.9 or newer.
 - [PyQt6](https://pypi.org/project/PyQt6/)
 - System libraries: `libX11`, `libXi`
 - [nerd-dictation](https://github.com/ideasman42/nerd-dictation) in `PATH` (or at `~/bin/nerd-dictation`) with the `vosk` Python package installed.
 - A Vosk model, normally at `~/.config/nerd-dictation/model` or under `/usr/share/vosk-models/`.
 - Audio recording for nerd-dictation: `parec` (PipeWire/PulseAudio) by default.
-- Input simulation for nerd-dictation: typically `xdotool`.
+- Input simulation for nerd-dictation: typically `xdotool` (X11 only).
 
-Example on Arch Linux:
+### Package examples
+
+Arch Linux:
 
 ```sh
 sudo pacman -S python-pyqt6 libx11 libxi pipewire-pulse xdotool
+```
+
+Debian / Ubuntu (X11 session):
+
+```sh
+sudo apt update
+sudo apt install python3-pyqt6 libx11-6 libxi6 libxkbcommon-x11-0 \
+    libxcb-cursor0 libegl1 libgl1 xdotool pulseaudio-utils
 # Install nerd-dictation and vosk separately, then place/download a Vosk model.
 ```
+
+Notes:
+
+- `pulseaudio-utils` provides `parec` for both PulseAudio and PipeWire's PulseAudio compatibility layer.
+- On a PipeWire system you can alternatively run nerd-dictation with `--input PW-CAT` and install `pipewire-bin`, if you prefer.
+- If you use `pipx`/PyPI wheels for PyQt6 instead of `python3-pyqt6`, keep the X11/Qt runtime libraries above installed.
 
 ## Installation
 
@@ -102,6 +119,20 @@ python3 -m pip install --user .
 ```
 
 This installs the `nerd-dictation-tray` command.
+
+Debian / Ubuntu example using the system PyQt6 package (avoids PEP 668
+externally-managed-environment restrictions on `pip install --user`):
+
+```sh
+sudo apt install python3-pyqt6 python3-venv
+python3 -m venv --system-site-packages ~/.local/share/nerd-dictation-tray/venv
+~/.local/share/nerd-dictation-tray/venv/bin/pip install .
+mkdir -p ~/.local/bin
+ln -sf ~/.local/share/nerd-dictation-tray/venv/bin/nerd-dictation-tray ~/.local/bin/nerd-dictation-tray
+```
+
+Alternatively install [pipx](https://pipx.pypa.io/) (`sudo apt install pipx`
+on Debian/Ubuntu), run `pipx ensurepath`, then `pipx install .`.
 
 You can also run directly from the checkout without installing:
 
