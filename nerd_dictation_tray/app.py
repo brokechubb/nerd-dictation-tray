@@ -87,7 +87,7 @@ from PyQt6.QtWidgets import (
 try:
     from . import __version__
 except ImportError:  # Allow running app.py directly from a checkout.
-    __version__ = "0.4.0"
+    __version__ = "0.5.0"
 
 APP_NAME = "nerd-dictation-tray"
 logger = logging.getLogger(APP_NAME)
@@ -736,6 +736,11 @@ def recommended_begin_cmd():
         "--sample-rate", str(sample_rate),
         "--idle-time", "0.05",
         "--full-sentence",
+        # Convert spoken numbers >= 2 to digits (keeps "one", "no one",
+        # "first", and "second" as words); no ordinal suffixes.
+        "--numbers-as-digits",
+        "--numbers-min-value", "2",
+        "--numbers-no-suffix",
     ]
     if model_dir is not None:
         parts.extend(["--vosk-model-dir", shlex.quote(str(model_dir))])

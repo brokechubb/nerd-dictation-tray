@@ -78,7 +78,7 @@ available model directory and launches nerd-dictation in warm suspended mode
   - **Vosk tuning:** inspect and edit the selected model's endpoint trailing-silence thresholds, with stock/responsive presets, backups, and automatic engine restart.
   - **Dictation config:** edit the nerd-dictation user config (`~/.config/nerd-dictation/nerd-dictation.py`) in a code editor with Python syntax validation, `nerd_dictation_process` check, backups, template reload, and live reload of the running engine.
   - **Commands:** edit/reset the begin, resume, and end/suspend commands.
-- **Basic dictation config included:** bundle a ready-to-use nerd-dictation post-processing config for punctuation, symbols, phrase-based Enter/Tab/Backspace/Space, and common capitalization fixes; install or restore it from Settings.
+- **Chat-focused dictation config included:** bundle a ready-to-use nerd-dictation post-processing config for conversational text: spoken punctuation/symbols with clean spacing, quote/parenthesis handling, sentence capitalization, common chat/tech acronyms, filler-word cleanup, and phrase-based control keys; install or restore it from Settings. Recommended begin command converts spoken numbers ≥ 2 to digits while keeping “one/first/second” natural and without ordinal suffixes.
 - **Audio diagnostics:** `--list-mics` lists PulseAudio/PipeWire sources and marks the configured microphone; `--test-mic [SECONDS]` records a short WAV and reports signal levels.
 - **CLI control:** send `--begin`, `--end`, `--toggle`, `--status`, `--exit`, etc. to the running tray via a local socket.
 - **Configurable commands:** customize the start, resume, and end/suspend commands.
@@ -233,7 +233,7 @@ Example:
   "auto_pause": true,
   "auto_pause_fullscreen": true,
   "auto_pause_apps": [],
-  "begin_cmd": "nerd-dictation begin --suspend-on-start --verbose 1 --sample-rate 16000 --idle-time 0.05 --full-sentence --vosk-model-dir ~/.config/nerd-dictation/model",
+  "begin_cmd": "nerd-dictation begin --suspend-on-start --verbose 1 --sample-rate 16000 --idle-time 0.05 --full-sentence --numbers-as-digits --numbers-min-value 2 --numbers-no-suffix --vosk-model-dir ~/.config/nerd-dictation/model",
   "resume_cmd": "nerd-dictation resume",
   "end_cmd": "nerd-dictation suspend"
 }
@@ -282,22 +282,42 @@ cp nerd_dictation_tray/templates/nerd-dictation.py \
    ~/.config/nerd-dictation/nerd-dictation.py
 ```
 
-It handles spoken punctuation (`comma`, `period`, `question mark`, …),
-symbols (`slash`, `at sign`, `underscore`, brackets, quotes, …), spacing
-cleanup, and common capitalization (`i` → `I`, `api` → `API`, `linux` →
-`Linux`). Control keys use multi-word phrases so ordinary prose is left
-alone:
+The bundled config is tuned for general conversation/chat:
+
+- Spoken punctuation (`comma`, `period`/`full stop`, `question mark`,
+  `exclamation mark`/`exclamation point`, `colon`, `semicolon`, `ellipsis`,
+  `dot dot dot`) with clean spacing, including quotes, parentheses, brackets,
+  hyphens, and symbols such as `slash`, `underscore`, `at sign`, `hashtag`,
+  `percent`, `plus sign`, and `pipe symbol`.
+- Sentence capitalization, including after `.`, `?`, `!`, and newlines.
+- Conservative whole-word fixes for common chat/tech terms (`i` → `I`,
+  `i'm` → `I'm`, `ok` → `OK`, `api` → `API`, `linux` → `Linux`, `github` →
+  `GitHub`, `iphone` → `iPhone`, etc.).
+- Removes pure filler words (`um`, `uh`, `uhm`, `erm`).
+- Phrase-based control keys so ordinary words stay untouched:
 
 | Spoken phrase | Effect |
 | --- | --- |
-| `press enter`, `enter key`, `new line` | Enter / newline |
 | `press tab`, `tab key` | Tab |
 | `press backspace`, `backspace key` | Backspace |
-| `press space`, `space bar` | Space |
 
-For example, “I have entered the building” and “enter the house” no longer
-trigger a newline; say “press enter” or “new line” instead. You can edit the
-installed file freely to add your own replacements.
+**Enter/new-line commands are intentionally omitted** for chat safety,
+because Return commonly sends the current message in chat apps. If your
+target app uses Return for newlines, add `"press enter": "\r"` to
+`REPLACEMENTS` in the config. Ordinary words such as “enter the house” or
+“new line” are left as text. You can edit the installed file freely to add
+or remove commands.
+
+The recommended begin command also includes:
+
+```text
+--numbers-as-digits --numbers-min-value 2 --numbers-no-suffix
+```
+
+This converts spoken numbers of 2 or more to digits (`two minutes` → `2 minutes`)
+while keeping `one`, `no one`, `first`, and `second` as words, avoiding “no 1”
+and “1st/2nd” oddities. Combine with the `vosk-model-en-us-0.22` model and
+stock Vosk endpoint timings for the best general chat accuracy.
 
 ### Vosk responsiveness tuning
 
@@ -342,9 +362,12 @@ The **Settings… → Model & audio** tab lists Vosk models found in
 | `vosk-model-small-en-us-0.15` | 40 MB | 9.85 / 10.38 | Fast/low-memory model for quick startup or constrained systems |
 
 The large models can use several GB of RAM; choose the small model if
-startup time or memory is more important than accuracy. To test another
-model, unpack it into `~/.config/vosk-models/<model-name>` (or browse for
-its directory in the tray dialog). Restart or select the model to reload it.
+startup time or memory is more important than accuracy. For general
+conversation/chat, `vosk-model-en-us-0.22` is the better balanced choice:
+GigaSpeech scores slightly better on read/podcast speech but is worse on
+short commands and TED-style speech. To test another model, unpack it into
+`~/.config/vosk-models/<model-name>` (or browse for its directory in the
+tray dialog). Restart or select the model to reload it.
 
 ### Python / Vosk environment
 
