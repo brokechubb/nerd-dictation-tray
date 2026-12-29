@@ -71,7 +71,7 @@ available model directory and launches nerd-dictation in warm suspended mode
   - Choose auto-pause apps from a checklist of currently open application windows.
   - Advanced case-insensitive regex patterns and `!` exclusions are supported.
   - App patterns are disabled by default; optional Steam/Proton/Wine example patterns are available in the pattern editor and below.
-- **Status window:** Markdown-formatted status with color-coded state, engine info, and commands.
+- **Live status window:** Markdown-formatted status with color-coded state, version, engine info, and commands that updates while open.
 - **Configurable commands:** customize the start, resume, and end/suspend commands.
 - **No external icon assets:** icons are rendered in code at multiple sizes.
 

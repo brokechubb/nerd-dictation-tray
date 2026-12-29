@@ -59,7 +59,7 @@ from PyQt6.QtWidgets import (
 try:
     from . import __version__
 except ImportError:  # Allow running app.py directly from a checkout.
-    __version__ = "0.1.3"
+    __version__ = "0.1.4"
 
 APP_NAME = "nerd-dictation-tray"
 _CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")
@@ -2412,17 +2412,7 @@ class TrayApp(QApplication):
         if exit_code != 0:
             self._show_message(f"Dictation end command exited with code {exit_code}.")
 
-    def _show_status(self):
-        if self._status_dialog is not None:
-            self._status_dialog.raise_()
-            self._status_dialog.activateWindow()
-            return
-        dlg = QDialog()
-        self._status_dialog = dlg
-        dlg.setWindowTitle(f"{APP_NAME} v{__version__} status")
-        layout = QVBoxLayout(dlg)
-        layout.setContentsMargins(18, 16, 18, 14)
-        layout.setSpacing(12)
+    def _status_markdown(self):
         state = self.state
         with state.lock:
             key_pressed = state.key_pressed
@@ -2466,7 +2456,7 @@ class TrayApp(QApplication):
             f"<span style='color:{status_color}; font-weight:700;'>"
             f"● {html.escape(status_text)}</span>"
         )
-        markdown = "\n".join([
+        return "\n".join([
             f"## {APP_NAME} status",
             "",
             f"**Version:** v{__version__}",
@@ -2490,11 +2480,40 @@ class TrayApp(QApplication):
             f"- **Resume command:** {md_code(state.resume_cmd)}",
             f"- **End command:** {md_code(state.end_cmd)}",
         ])
-        label = QLabel(markdown)
+
+    def _show_status(self):
+        if self._status_dialog is not None:
+            self._status_dialog.raise_()
+            self._status_dialog.activateWindow()
+            return
+        dlg = QDialog()
+        self._status_dialog = dlg
+        dlg.setWindowTitle(f"{APP_NAME} v{__version__} status")
+        layout = QVBoxLayout(dlg)
+        layout.setContentsMargins(18, 16, 18, 14)
+        layout.setSpacing(12)
+        label = QLabel(self._status_markdown())
         label.setTextFormat(Qt.TextFormat.MarkdownText)
         label.setWordWrap(True)
         label.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
         label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+
+        def refresh():
+            markdown = self._status_markdown()
+            if markdown == label.text():
+                return
+            label.setText(markdown)
+            if dlg.isVisible():
+                hint = dlg.sizeHint()
+                width = max(dlg.width(), hint.width())
+                height = max(dlg.height(), hint.height())
+                if width != dlg.width() or height != dlg.height():
+                    dlg.resize(width, height)
+
+        timer = QTimer(dlg)
+        timer.setInterval(200)
+        timer.timeout.connect(refresh)
+        timer.start()
         btn = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok)
         btn.accepted.connect(dlg.accept)
         layout.addWidget(label)
@@ -2504,6 +2523,7 @@ class TrayApp(QApplication):
         try:
             dlg.exec()
         finally:
+            timer.stop()
             self._status_dialog = None
             dlg.deleteLater()
 

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nerd-dictation-tray"
-version = "0.1.3"
+version = "0.1.4"
 description = "Push-to-talk X11 system tray front-end for nerd-dictation with offline Vosk speech-to-text, warm model loading, and auto-pause for fullscreen windows, games, etc."
 readme = "README.md"
 license = "MIT"
