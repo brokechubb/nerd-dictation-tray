@@ -31,7 +31,16 @@ import threading
 import time
 from pathlib import Path
 
-from PyQt6.QtCore import QObject, QProcess, QRectF, QSocketNotifier, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import (
+    QLockFile,
+    QObject,
+    QProcess,
+    QRectF,
+    QSocketNotifier,
+    Qt,
+    QTimer,
+    pyqtSignal,
+)
 from PyQt6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
@@ -50,7 +59,7 @@ from PyQt6.QtWidgets import (
 try:
     from . import __version__
 except ImportError:  # Allow running app.py directly from a checkout.
-    __version__ = "0.1.2"
+    __version__ = "0.1.3"
 
 APP_NAME = "nerd-dictation-tray"
 _CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")
@@ -1479,6 +1488,14 @@ class TrayApp(QApplication):
         self.setApplicationDisplayName(APP_NAME)
         self.setQuitOnLastWindowClosed(False)
 
+        lock_dir = Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir())
+        lock_path = lock_dir / f"{APP_NAME}-{os.getuid()}.lock"
+        self._instance_lock = QLockFile(str(lock_path))
+        self._instance_lock.setStaleLockTime(0)
+        if not self._instance_lock.tryLock():
+            print(f"{APP_NAME}: already running", file=sys.stderr)
+            raise SystemExit(0)
+
         self.state = HoldState()
         self.config = load_config()
         self.state.begin_cmd = self.config["begin_cmd"]
@@ -2715,6 +2732,9 @@ class TrayApp(QApplication):
             self.monitor = None
         if getattr(self, "grabber", None) is not None:
             self.grabber.close()
+        if getattr(self, "_instance_lock", None) is not None:
+            self._instance_lock.unlock()
+            self._instance_lock = None
 
 
 def main():

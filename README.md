@@ -65,6 +65,7 @@ available model directory and launches nerd-dictation in warm suspended mode
   - white cut-out waveform when ready
   - red waveform while recording
   - muted pause icon when disabled or auto-paused
+- **Single instance:** launching the app while it is already running exits cleanly without starting a second tray icon.
 - **Tray enable/disable:** manually enable or disable dictation from the right-click menu.
 - **Auto-pause:** automatically disable dictation for fullscreen windows, games, etc.
   - Choose auto-pause apps from a checklist of currently open application windows.
