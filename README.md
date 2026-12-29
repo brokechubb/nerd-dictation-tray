@@ -69,7 +69,7 @@ available model directory and launches nerd-dictation in warm suspended mode
 - **Auto-pause:** automatically disable dictation for fullscreen windows, games, etc.
   - Choose auto-pause apps from a checklist of currently open application windows.
   - Advanced case-insensitive regex patterns and `!` exclusions are supported.
-  - Defaults detect Steam/Proton/Wine game processes, Steam Linux Runtime (`pressure-vessel`), and `gamescope`.
+  - App patterns are disabled by default; optional Steam/Proton/Wine example patterns are available in the pattern editor and below.
 - **Status window:** Markdown-formatted status with color-coded state, engine info, and commands.
 - **Configurable commands:** customize the start, resume, and end/suspend commands.
 - **No external icon assets:** icons are rendered in code at multiple sizes.
@@ -186,11 +186,7 @@ Example:
   "enabled": true,
   "auto_pause": true,
   "auto_pause_fullscreen": true,
-  "auto_pause_apps": [
-    "^wine(?:64)?(?:-preloader)?$|[/\\\\]wine(?:64)?(?:-preloader)?(?=$|[/\\\\\\s\"'])|^wineserver$",
-    "^proton(?:[-_][a-z0-9.]+)?$|[/\\\\]proton(?:[-_][a-z0-9.]+)?(?=$|[/\\\\\\s\"'])",
-    "pressure-vessel|gamescope|steam_app_\\d+"
-  ],
+  "auto_pause_apps": [],
   "begin_cmd": "nerd-dictation begin --suspend-on-start --verbose 1 --sample-rate 16000 --idle-time 0.05 --full-sentence --vosk-model-dir ~/.config/nerd-dictation/model",
   "resume_cmd": "nerd-dictation resume",
   "end_cmd": "nerd-dictation suspend"
@@ -212,6 +208,16 @@ Prefix an entry with `!` to exclude matching apps. For example:
   "firefox",
   "steam_app_\\d+",
   "!^firefox$"
+]
+```
+
+Example patterns for detecting running Steam/Proton/Wine games are **not enabled by default**. You can insert them with **Insert examples** in **Edit auto-pause patterns…**, or add them manually:
+
+```json
+"auto_pause_apps": [
+  "^wine(?:64)?(?:-preloader)?$|[/\\\\]wine(?:64)?(?:-preloader)?(?=$|[/\\\\\\s\"'])|^wineserver$",
+  "^proton(?:[-_][a-z0-9.]+)?$|[/\\\\]proton(?:[-_][a-z0-9.]+)?(?=$|[/\\\\\\s\"'])",
+  "pressure-vessel|gamescope|steam_app_\\d+"
 ]
 ```
 

@@ -188,8 +188,10 @@ def recommended_begin_cmd():
     return " ".join(parts)
 
 
-DEFAULT_AUTO_PAUSE_APPS = [
-    # Wine/Proton process names or executable paths used by Steam/Proton games.
+DEFAULT_AUTO_PAUSE_APPS = []
+
+# Optional examples: detect Wine/Proton runs typically used by Steam/Proton games.
+EXAMPLE_AUTO_PAUSE_APPS = [
     r"^wine(?:64)?(?:-preloader)?$|[/\\]wine(?:64)?(?:-preloader)?(?=$|[/\\\s\"'])|^wineserver$",
     r"^proton(?:[-_][a-z0-9.]+)?$|[/\\]proton(?:[-_][a-z0-9.]+)?(?=$|[/\\\s\"'])",
     r"pressure-vessel|gamescope|steam_app_\d+",
@@ -1841,7 +1843,9 @@ class TrayApp(QApplication):
             "Each line is a case-insensitive regular expression matched against the\n"
             "window title, WM_CLASS, and process name/path/command line.\n"
             "Prefix a line with ! to exclude matching apps.\n"
-            "Remove all lines to disable app-based auto-pause."
+            "No app patterns are enabled by default; use “Insert examples” for\n"
+            "Steam/Proton/Wine detection patterns (or choose open apps from the\n"
+            "“Configure auto-pause apps…” dialog)."
         )
         label.setWordWrap(True)
         edit = QPlainTextEdit()
@@ -1850,9 +1854,9 @@ class TrayApp(QApplication):
         box = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
-        restore_btn = box.addButton("Restore defaults", QDialogButtonBox.ButtonRole.ResetRole)
-        restore_btn.clicked.connect(
-            lambda: edit.setPlainText("\n".join(DEFAULT_AUTO_PAUSE_APPS))
+        examples_btn = box.addButton("Insert examples", QDialogButtonBox.ButtonRole.ResetRole)
+        examples_btn.clicked.connect(
+            lambda: edit.setPlainText("\n".join(EXAMPLE_AUTO_PAUSE_APPS))
         )
         result = {}
 
