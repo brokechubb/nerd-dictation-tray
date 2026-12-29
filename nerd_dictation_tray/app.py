@@ -16,6 +16,7 @@
 # No external icon file needed — a small icon is generated in code.
 
 import argparse
+import ast
 import ctypes
 import ctypes.util
 import html
@@ -47,13 +48,21 @@ from PyQt6.QtCore import (
     QTimer,
     pyqtSignal,
 )
-from PyQt6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPixmap
+from PyQt6.QtGui import (
+    QColor,
+    QFontDatabase,
+    QIcon,
+    QPainter,
+    QPainterPath,
+    QPixmap,
+)
 from PyQt6.QtNetwork import QLocalServer
 from PyQt6.QtWidgets import (
     QApplication,
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
@@ -67,13 +76,15 @@ from PyQt6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QSystemTrayIcon,
+    QTabWidget,
     QVBoxLayout,
+    QWidget,
 )
 
 try:
     from . import __version__
 except ImportError:  # Allow running app.py directly from a checkout.
-    __version__ = "0.2.2"
+    __version__ = "0.3.0"
 
 APP_NAME = "nerd-dictation-tray"
 logger = logging.getLogger(APP_NAME)
@@ -154,11 +165,17 @@ def detect_model_sample_rate(model_dir):
     return 16000
 
 
-VOSK_ENDPOINT_TUNING = (
-    ("--endpoint.rule2.min-trailing-silence", "0.25"),
-    ("--endpoint.rule3.min-trailing-silence", "0.25"),
-    ("--endpoint.rule4.min-trailing-silence", "0.3"),
+VOSK_ENDPOINT_DEFAULTS = (
+    ("--endpoint.rule2.min-trailing-silence", 0.5),
+    ("--endpoint.rule3.min-trailing-silence", 1.0),
+    ("--endpoint.rule4.min-trailing-silence", 2.0),
 )
+VOSK_ENDPOINT_RESPONSIVE = (
+    ("--endpoint.rule2.min-trailing-silence", 0.25),
+    ("--endpoint.rule3.min-trailing-silence", 0.25),
+    ("--endpoint.rule4.min-trailing-silence", 0.3),
+)
+VOSK_ENDPOINT_TUNING = VOSK_ENDPOINT_RESPONSIVE
 
 # Before suspending the warm engine, let it finish processing recorded audio
 # and typing any pending result. Sending SIGUSR1 while nerd-dictation is in the
@@ -235,23 +252,65 @@ def process_ready_for_warm_suspend(pid):
     return True
 
 
-def tune_vosk_model_config(model_dir):
-    """Apply extra-responsive endpoint settings to a Vosk model.conf.
+def _backup_file(path):
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    backup = path.with_name(path.name + f".bak-{stamp}")
+    counter = 1
+    while backup.exists():
+        backup = path.with_name(path.name + f".bak-{stamp}-{counter}")
+        counter += 1
+    backup.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+    return backup
 
-    Returns the path to the backup copy.
+
+def _format_float(value):
+    return f"{float(value):g}"
+
+
+def read_vosk_endpoint_values(model_dir):
+    """Return the endpoint trailing-silence values for a Vosk model."""
+    values = {key: default for key, default in VOSK_ENDPOINT_DEFAULTS}
+    conf_path = Path(model_dir).expanduser() / "conf" / "model.conf"
+    try:
+        text = conf_path.read_text(encoding="utf-8")
+    except OSError:
+        return values
+    for line in text.splitlines():
+        stripped = line.strip()
+        for key in values:
+            prefix = key + "="
+            if stripped.startswith(prefix):
+                raw = stripped[len(prefix):].strip()
+                try:
+                    values[key] = float(raw)
+                except ValueError:
+                    pass
+    return values
+
+
+def write_vosk_endpoint_values(model_dir, values):
+    """Write endpoint trailing-silence values into a Vosk model.conf.
+
+    A timestamped backup is created first. Returns the backup path.
     """
     model_path = Path(model_dir).expanduser()
     conf_path = model_path / "conf" / "model.conf"
     if not conf_path.is_file():
         raise FileNotFoundError(conf_path)
+    prepared = []
+    keys = [key for key, _default in VOSK_ENDPOINT_DEFAULTS]
+    for key in keys:
+        if key not in values:
+            continue
+        value = float(values[key])
+        if value <= 0:
+            raise ValueError(f"{key} must be greater than zero")
+        prepared.append((key, value))
     original = conf_path.read_text(encoding="utf-8")
-    backup = conf_path.with_name(
-        conf_path.name + time.strftime(".bak-%Y%m%d-%H%M%S")
-    )
-    backup.write_text(original, encoding="utf-8")
+    backup = _backup_file(conf_path)
     text = original
-    for key, value in VOSK_ENDPOINT_TUNING:
-        replacement = f"{key}={value}"
+    for key, value in prepared:
+        replacement = f"{key}={_format_float(value)}"
         pattern = re.compile(
             r"^\s*" + re.escape(key) + r"\s*=.*$", re.MULTILINE
         )
@@ -263,6 +322,56 @@ def tune_vosk_model_config(model_dir):
             text += replacement + "\n"
     conf_path.write_text(text, encoding="utf-8")
     return backup
+
+
+def tune_vosk_model_config(model_dir):
+    """Apply extra-responsive endpoint settings to a Vosk model.conf.
+
+    Returns the path to the backup copy.
+    """
+    return write_vosk_endpoint_values(model_dir, dict(VOSK_ENDPOINT_RESPONSIVE))
+
+
+def dictation_config_path():
+    return NERD_DICTATION_CONFIG_DIR / "nerd-dictation.py"
+
+
+def validate_user_config_text(text):
+    """Return (ok, error_message) for a nerd-dictation user config script."""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError as e:
+        line = f" on line {e.lineno}" if e.lineno else ""
+        return False, f"Syntax error{line}: {e.msg}"
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name == "nerd_dictation_process":
+                return True, ""
+    return False, "Missing required function: nerd_dictation_process(text)"
+
+
+def save_dictation_user_config(text):
+    """Validate and atomically save the nerd-dictation user config.
+
+    Returns (path, backup_path_or_none).
+    """
+    ok, error = validate_user_config_text(text)
+    if not ok:
+        raise ValueError(error)
+    target = dictation_config_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    backup = _backup_file(target) if target.exists() else None
+    tmp_path = target.with_name(target.name + ".tmp")
+    try:
+        tmp_path.write_text(text, encoding="utf-8")
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+    return target, backup
 
 
 def basic_user_config_template():
@@ -1941,13 +2050,7 @@ class TrayApp(QApplication):
         self.menu.addAction("Edit auto-pause patterns…").triggered.connect(self._edit_auto_pause_patterns)
         self.menu.addSeparator()
         self.menu.addAction("Set hold key…").triggered.connect(self._choose_hold_key)
-        self.menu.addAction("Model and microphone…").triggered.connect(self._choose_model_microphone)
-        self.menu.addAction("Tune Vosk responsiveness…").triggered.connect(
-            self._tune_vosk_responsiveness
-        )
-        self.menu.addAction("Install basic dictation config…").triggered.connect(
-            self._install_basic_dictation_config
-        )
+        self.menu.addAction("Settings…").triggered.connect(self._open_settings)
         self.menu.addAction("Set begin command…").triggered.connect(self._choose_begin_cmd)
         self.menu.addAction("Set resume command…").triggered.connect(self._choose_resume_cmd)
         self.menu.addAction("Set end command…").triggered.connect(self._choose_end_cmd)
@@ -3261,16 +3364,52 @@ class TrayApp(QApplication):
 
     # -- command settings dialogs -----------------------------------------
 
-    def _choose_model_microphone(self):
+    def _open_settings(self):
         current_model_option = get_command_option(self.state.begin_cmd, "--vosk-model-dir")
         detected_model = detect_model_dir()
         initial_model = current_model_option or (str(detected_model) if detected_model else "")
+        initial_model_normalized = (
+            str(Path(initial_model).expanduser()) if initial_model else ""
+        )
         initial_mic = get_command_option(self.state.begin_cmd, "--pulse-device-name")
+        initial_cmd = self.state.begin_cmd
+        config_path = dictation_config_path()
+        try:
+            template_text = basic_user_config_template()
+        except OSError:
+            template_text = ""
+        try:
+            config_file_exists = config_path.exists()
+            initial_config_text = (
+                config_path.read_text(encoding="utf-8")
+                if config_file_exists
+                else template_text
+            )
+        except OSError:
+            config_file_exists = False
+            initial_config_text = template_text
+
+        def endpoint_defaults():
+            return {key: default for key, default in VOSK_ENDPOINT_DEFAULTS}
+
+        def load_model_values(model_text):
+            if model_text:
+                model_path = Path(model_text).expanduser()
+                if _looks_like_model_dir(model_path):
+                    return read_vosk_endpoint_values(str(model_path))
+            return endpoint_defaults()
 
         dlg = QDialog()
-        dlg.setWindowTitle("Model and microphone")
+        dlg.setWindowTitle("Dictation settings")
+        dlg.setMinimumWidth(760)
         layout = QVBoxLayout(dlg)
-        form = QFormLayout()
+        tabs = QTabWidget()
+        layout.addWidget(tabs)
+
+        # --- Model and microphone tab
+        model_tab = QWidget()
+        model_layout = QVBoxLayout(model_tab)
+        model_form = QFormLayout()
 
         model_combo = QComboBox()
         model_combo.setEditable(True)
@@ -3282,13 +3421,10 @@ class TrayApp(QApplication):
         else:
             model_combo.setEditText(initial_model)
         browse_btn = QPushButton("Browse…")
-        browse_btn.clicked.connect(
-            lambda: self._browse_model_dir(dlg, model_combo)
-        )
         model_row = QHBoxLayout()
         model_row.addWidget(model_combo, 1)
         model_row.addWidget(browse_btn)
-        form.addRow("Model directory:", model_row)
+        model_form.addRow("Model directory:", model_row)
 
         mic_combo = QComboBox()
         mic_combo.addItem("System default", "")
@@ -3303,58 +3439,302 @@ class TrayApp(QApplication):
             mic_index = mic_combo.count() - 1
         if mic_index >= 0:
             mic_combo.setCurrentIndex(mic_index)
-        form.addRow("Microphone:", mic_combo)
+        model_form.addRow("Microphone:", mic_combo)
+        model_layout.addLayout(model_form)
 
-        layout.addLayout(form)
-        note = QLabel(
-            "Model directory can be left empty to let nerd-dictation use its "
-            "default model. Changes update the begin command and restart the "
-            "dictation engine. A selected model directory must be a Vosk model "
-            "containing conf/mfcc.conf or am/final.mdl."
+        model_note = QLabel(
+            "Choose the Vosk model and PulseAudio/PipeWire microphone. "
+            "Changing either updates the begin command and restarts the dictation engine."
         )
-        note.setWordWrap(True)
-        layout.addWidget(note)
+        model_note.setWordWrap(True)
+        model_layout.addWidget(model_note)
+        model_layout.addStretch(1)
+        tabs.addTab(model_tab, "Model && microphone")
 
-        def on_accept():
+        # --- Vosk tuning tab
+        tuning_tab = QWidget()
+        tuning_layout = QVBoxLayout(tuning_tab)
+        tuning_path_label = QLabel()
+        tuning_path_label.setWordWrap(True)
+        tuning_layout.addWidget(tuning_path_label)
+        tuning_form = QFormLayout()
+
+        def make_spin():
+            spin = QDoubleSpinBox()
+            spin.setDecimals(2)
+            spin.setRange(0.05, 10.0)
+            spin.setSingleStep(0.05)
+            spin.setSuffix(" s")
+            return spin
+
+        spins = {
+            key: make_spin() for key, _default in VOSK_ENDPOINT_DEFAULTS
+        }
+        rule_labels = {
+            "--endpoint.rule2.min-trailing-silence": "Rule 2 (short pause):",
+            "--endpoint.rule3.min-trailing-silence": "Rule 3 (medium pause):",
+            "--endpoint.rule4.min-trailing-silence": "Rule 4 (long pause):",
+        }
+        for key, _default in VOSK_ENDPOINT_DEFAULTS:
+            tuning_form.addRow(rule_labels[key], spins[key])
+        tuning_layout.addLayout(tuning_form)
+
+        tuning_presets = QHBoxLayout()
+        stock_btn = QPushButton("Stock defaults")
+        responsive_btn = QPushButton("Responsive preset")
+        reload_tuning_btn = QPushButton("Reload")
+        tuning_presets.addWidget(stock_btn)
+        tuning_presets.addWidget(responsive_btn)
+        tuning_presets.addWidget(reload_tuning_btn)
+        tuning_presets.addStretch(1)
+        tuning_layout.addLayout(tuning_presets)
+
+        tuning_note = QLabel(
+            "Lower trailing-silence values finalize phrases sooner but can split "
+            "sentences at short pauses and reduce recognition accuracy. Stock Vosk "
+            "defaults are 0.50 / 1.00 / 2.00 s; the responsive preset is "
+            "0.25 / 0.25 / 0.30 s.\n\n"
+            "Saving changes writes the selected model's conf/model.conf after "
+            "creating a timestamped backup and restarts the dictation engine."
+        )
+        tuning_note.setWordWrap(True)
+        tuning_layout.addWidget(tuning_note)
+        tuning_layout.addStretch(1)
+        tabs.addTab(tuning_tab, "Vosk tuning")
+
+        tuning_state = {"initial_values": endpoint_defaults()}
+
+        def set_spin_values(values):
+            for key, spin in spins.items():
+                default = dict(VOSK_ENDPOINT_DEFAULTS)[key]
+                spin.setValue(float(values.get(key, default)))
+
+        def refresh_tuning_fields():
             model_text = model_combo.currentText().strip()
-            if model_text:
-                model_path = Path(model_text).expanduser()
-                if not _looks_like_model_dir(model_path):
-                    QMessageBox.warning(
-                        dlg,
-                        "Model directory",
-                        f"{model_text!r} does not look like a Vosk model directory.\n"
-                        "Expected conf/mfcc.conf or am/final.mdl inside it.",
+            model_path = Path(model_text).expanduser() if model_text else None
+            values = load_model_values(model_text)
+            tuning_state["initial_values"] = values
+            set_spin_values(values)
+            if model_path and _looks_like_model_dir(model_path):
+                conf_path = model_path / "conf" / "model.conf"
+                if conf_path.is_file():
+                    tuning_path_label.setText(
+                        f"Selected model: {model_text}\nConfiguration file: {conf_path}"
                     )
+                else:
+                    tuning_path_label.setText(
+                        f"Selected model has no conf/model.conf: {conf_path}"
+                    )
+            else:
+                tuning_path_label.setText(
+                    "Select a valid Vosk model directory to edit its endpoint settings."
+                )
+
+        stock_btn.clicked.connect(
+            lambda: set_spin_values(dict(VOSK_ENDPOINT_DEFAULTS))
+        )
+        responsive_btn.clicked.connect(
+            lambda: set_spin_values(dict(VOSK_ENDPOINT_RESPONSIVE))
+        )
+        reload_tuning_btn.clicked.connect(refresh_tuning_fields)
+
+        # --- Dictation config editor tab
+        config_tab = QWidget()
+        config_layout = QVBoxLayout(config_tab)
+        config_label = QLabel(
+            f"nerd-dictation user configuration: {config_path}\n"
+            + (
+                ""
+                if config_file_exists
+                else "Not installed yet — the bundled template is loaded; Save will install it.\n"
+            )
+            + "Save validates the Python syntax and requires a "
+            "nerd_dictation_process(text) function. A backup is created before "
+            "overwriting an existing file; a running engine is reloaded."
+        )
+        config_label.setWordWrap(True)
+        config_layout.addWidget(config_label)
+        config_edit = QPlainTextEdit()
+        config_edit.setPlainText(initial_config_text)
+        config_edit.setFont(
+            QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
+        )
+        config_edit.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        config_edit.setMinimumHeight(320)
+        config_layout.addWidget(config_edit, 1)
+        config_buttons = QHBoxLayout()
+        reload_config_btn = QPushButton("Reload from disk")
+        template_btn = QPushButton("Load bundled template")
+        config_buttons.addWidget(reload_config_btn)
+        config_buttons.addWidget(template_btn)
+        config_buttons.addStretch(1)
+        config_layout.addLayout(config_buttons)
+        tabs.addTab(config_tab, "Dictation config")
+
+        config_baseline = {
+            "text": config_edit.toPlainText() if config_file_exists else ""
+        }
+
+        def reload_config_from_disk():
+            exists = config_path.exists()
+            try:
+                text = (
+                    config_path.read_text(encoding="utf-8")
+                    if exists
+                    else template_text
+                )
+            except OSError as e:
+                QMessageBox.warning(
+                    dlg, "Dictation config", f"Could not read {config_path}:\n{e}"
+                )
+                return
+            config_edit.setPlainText(text)
+            config_baseline["text"] = config_edit.toPlainText() if exists else ""
+
+        def load_template_into_editor():
+            if config_edit.toPlainText() != config_baseline["text"]:
+                reply = QMessageBox.question(
+                    dlg,
+                    "Load bundled template",
+                    "Replace the editor contents with the bundled basic dictation "
+                    "config? Your current edits are not saved until you press OK.",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if reply != QMessageBox.StandardButton.Yes:
                     return
-            dlg.accept()
+            config_edit.setPlainText(template_text)
+
+        reload_config_btn.clicked.connect(reload_config_from_disk)
+        template_btn.clicked.connect(load_template_into_editor)
+
+        def browse_model():
+            self._browse_model_dir(dlg, model_combo)
+            refresh_tuning_fields()
+
+        browse_btn.clicked.connect(browse_model)
+        model_combo.currentIndexChanged.connect(lambda _index: refresh_tuning_fields())
+        if model_combo.lineEdit() is not None:
+            model_combo.lineEdit().editingFinished.connect(refresh_tuning_fields)
+        refresh_tuning_fields()
 
         box = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
+        layout.addWidget(box)
+
+        def on_accept():
+            model_text = model_combo.currentText().strip()
+            model_path = Path(model_text).expanduser() if model_text else None
+            if model_path is not None and not _looks_like_model_dir(model_path):
+                QMessageBox.warning(
+                    dlg,
+                    "Model directory",
+                    f"{model_text!r} does not look like a Vosk model directory.\n"
+                    "Expected conf/mfcc.conf or am/final.mdl inside it.",
+                )
+                tabs.setCurrentWidget(model_tab)
+                return
+
+            new_model = str(model_path) if model_path else ""
+            new_mic = mic_combo.currentData() or ""
+            new_config_text = config_edit.toPlainText()
+            config_changed = new_config_text != config_baseline["text"]
+            if config_changed:
+                ok, error = validate_user_config_text(new_config_text)
+                if not ok:
+                    QMessageBox.warning(
+                        dlg,
+                        "Dictation config",
+                        f"Invalid nerd-dictation config:\n{error}",
+                    )
+                    tabs.setCurrentWidget(config_tab)
+                    config_edit.setFocus()
+                    return
+
+            new_tuning = {key: float(spin.value()) for key, spin in spins.items()}
+            old_tuning = tuning_state["initial_values"]
+            tuning_changed = any(
+                abs(new_tuning[key] - float(old_tuning.get(key, default))) > 1e-9
+                for key, default in VOSK_ENDPOINT_DEFAULTS
+            )
+            if tuning_changed:
+                if model_path is None or not (model_path / "conf" / "model.conf").is_file():
+                    QMessageBox.warning(
+                        dlg,
+                        "Vosk tuning",
+                        "Cannot apply Vosk endpoint tuning because the selected model "
+                        "has no conf/model.conf file.",
+                    )
+                    tabs.setCurrentWidget(tuning_tab)
+                    return
+
+            tuning_backup = None
+            if tuning_changed:
+                try:
+                    tuning_backup = write_vosk_endpoint_values(
+                        str(model_path), new_tuning
+                    )
+                except (OSError, ValueError) as e:
+                    QMessageBox.warning(
+                        dlg, "Vosk tuning", f"Could not update model.conf:\n{e}"
+                    )
+                    tabs.setCurrentWidget(tuning_tab)
+                    return
+
+            config_backup = None
+            if config_changed:
+                try:
+                    _saved_path, config_backup = save_dictation_user_config(
+                        new_config_text
+                    )
+                except (OSError, ValueError) as e:
+                    QMessageBox.warning(
+                        dlg, "Dictation config", f"Could not save config:\n{e}"
+                    )
+                    tabs.setCurrentWidget(config_tab)
+                    return
+
+            new_cmd = initial_cmd
+            if new_model != initial_model_normalized:
+                new_cmd = set_command_option(new_cmd, "--vosk-model-dir", new_model)
+            if new_mic != initial_mic:
+                new_cmd = set_command_option(
+                    new_cmd, "--pulse-device-name", new_mic
+                )
+            cmd_changed = new_cmd != self.state.begin_cmd
+            if cmd_changed:
+                self.state.begin_cmd = new_cmd
+                self.config["begin_cmd"] = new_cmd
+                self._persist_config()
+
+            engine_restart = cmd_changed or tuning_changed
+            if engine_restart:
+                self._stop_engine()
+                self._refresh_activation()
+            elif config_changed and self._daemon_proc is not None and self._daemon_ready:
+                self._send_daemon_signal(signal.SIGHUP)
+
+            messages = ["Settings saved."]
+            if tuning_backup:
+                messages.append(f"Vosk config backup: {tuning_backup}")
+            if config_changed:
+                messages.append(
+                    f"Dictation config saved: {config_path}"
+                    + (f" (backup: {config_backup})" if config_backup else "")
+                )
+            if engine_restart:
+                messages.append("Dictation engine restarted.")
+            elif config_changed and self._daemon_proc is not None and self._daemon_ready:
+                messages.append("Dictation config reloaded.")
+            logger.info("Settings updated")
+            self._show_message("\n".join(messages), 4000)
+            dlg.accept()
+
         box.accepted.connect(on_accept)
         box.rejected.connect(dlg.reject)
-        layout.addWidget(box)
-        dlg.resize(620, 260)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
-
-        model_text = model_combo.currentText().strip()
-        new_model = str(Path(model_text).expanduser()) if model_text else ""
-        new_mic = mic_combo.currentData() or ""
-        new_cmd = self.state.begin_cmd
-        if new_model != initial_model:
-            new_cmd = set_command_option(new_cmd, "--vosk-model-dir", new_model)
-        if new_mic != initial_mic:
-            new_cmd = set_command_option(new_cmd, "--pulse-device-name", new_mic)
-        if new_cmd == self.state.begin_cmd:
-            return
-        self.state.begin_cmd = new_cmd
-        self.config["begin_cmd"] = new_cmd
-        self._persist_config()
-        self._stop_engine()
-        self._refresh_activation()
-        self._show_message("Model and microphone settings updated.", 2500)
+        dlg.resize(800, 560)
+        dlg.exec()
 
     @staticmethod
     def _browse_model_dir(parent, combo):
@@ -3367,84 +3747,6 @@ class TrayApp(QApplication):
         )
         if chosen:
             combo.setEditText(chosen)
-
-    def _tune_vosk_responsiveness(self):
-        model_dir = get_command_option(self.state.begin_cmd, "--vosk-model-dir")
-        if not model_dir:
-            detected = detect_model_dir()
-            model_dir = str(detected) if detected else ""
-        if not model_dir:
-            self._show_message("No Vosk model directory found.")
-            return
-        conf_path = Path(model_dir).expanduser() / "conf" / "model.conf"
-        if not conf_path.is_file():
-            self._show_message(f"Model configuration not found:\n{conf_path}")
-            return
-        reply = QMessageBox.question(
-            None,
-            "Tune Vosk responsiveness",
-            "Apply extra-responsive Vosk endpoint timing to:\n"
-            f"{conf_path}\n\n"
-            "This lowers Vosk's trailing-silence thresholds so phrases finish "
-            "sooner (it may split sentences more aggressively).\n\n"
-            "A backup will be created first and the dictation engine will be "
-            "restarted.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if reply != QMessageBox.StandardButton.Yes:
-            return
-        try:
-            backup = tune_vosk_model_config(model_dir)
-        except OSError as e:
-            self._show_message(f"Could not tune model configuration:\n{e}")
-            return
-        logger.info("Tuned Vosk model config %s (backup: %s)", conf_path, backup)
-        self._stop_engine()
-        self._refresh_activation()
-        self._show_message(
-            f"Vosk responsiveness tuned.\nBackup: {backup}", 3000
-        )
-
-    def _install_basic_dictation_config(self):
-        target = NERD_DICTATION_CONFIG_DIR / "nerd-dictation.py"
-        try:
-            template = basic_user_config_template()
-        except OSError as e:
-            self._show_message(f"Could not load bundled config template:\n{e}")
-            return
-        if target.exists():
-            reply = QMessageBox.question(
-                None,
-                "Basic dictation config",
-                f"{target} already exists.\n\n"
-                "Replace it with the basic config and keep a backup?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            if reply != QMessageBox.StandardButton.Yes:
-                return
-            backup = target.with_name(
-                target.name + time.strftime(".bak-%Y%m%d-%H%M%S")
-            )
-            try:
-                backup.write_text(target.read_text(encoding="utf-8"), encoding="utf-8")
-            except OSError as e:
-                self._show_message(f"Could not back up existing config:\n{e}")
-                return
-        try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(template, encoding="utf-8")
-        except OSError as e:
-            self._show_message(f"Could not write basic config:\n{e}")
-            return
-        if self._daemon_proc is not None and self._daemon_ready:
-            self._send_daemon_signal(signal.SIGHUP)
-        logger.info("Installed basic nerd-dictation config at %s", target)
-        self._show_message(
-            f"Basic nerd-dictation config installed:\n{target}",
-            3000,
-        )
 
     def _choose_begin_cmd(self):
         cmd, ok = QInputDialog.getText(

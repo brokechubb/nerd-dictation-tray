@@ -72,9 +72,11 @@ available model directory and launches nerd-dictation in warm suspended mode
   - Advanced case-insensitive regex patterns and `!` exclusions are supported.
   - App patterns are disabled by default; optional Steam/Proton/Wine example patterns are available in the pattern editor and below.
 - **Live status window:** Markdown-formatted status with color-coded state, version, engine info, and commands that updates while open.
-- **Model and microphone settings:** pick an installed Vosk model directory (or browse for one) and choose a PulseAudio/PipeWire source from a dropdown.
-- **Basic dictation config included:** bundle a ready-to-use nerd-dictation post-processing config for punctuation, symbols, phrase-based Enter/Tab/Backspace/Space, and common capitalization fixes; install it from the tray menu.
-- **Vosk responsiveness tuning:** optional tray action to apply extra-responsive Vosk endpoint settings (with a backup of `model.conf`).
+- **Settings dialog:** a tabbed settings window for:
+  - **Model & microphone:** pick an installed Vosk model directory (or browse for one) and choose a PulseAudio/PipeWire source from a dropdown.
+  - **Vosk tuning:** inspect and edit the selected model's endpoint trailing-silence thresholds, with stock/responsive presets, backups, and automatic engine restart.
+  - **Dictation config:** edit the nerd-dictation user config (`~/.config/nerd-dictation/nerd-dictation.py`) in a code editor with Python syntax validation, `nerd_dictation_process` check, backups, template reload, and live reload of the running engine.
+- **Basic dictation config included:** bundle a ready-to-use nerd-dictation post-processing config for punctuation, symbols, phrase-based Enter/Tab/Backspace/Space, and common capitalization fixes; install or restore it from Settings.
 - **Audio diagnostics:** `--list-mics` lists PulseAudio/PipeWire sources and marks the configured microphone; `--test-mic [SECONDS]` records a short WAV and reports signal levels.
 - **CLI control:** send `--begin`, `--end`, `--toggle`, `--status`, `--exit`, etc. to the running tray via a local socket.
 - **Configurable commands:** customize the start, resume, and end/suspend commands.
@@ -168,9 +170,10 @@ The hotkey is monitored passively via XInput2 raw events, so the key event still
 - **Configure auto-pause apps…** — choose from a checklist of currently open applications.
 - **Edit auto-pause patterns…** — advanced regex pattern editor; prefix a line with `!` to exclude an app.
 - **Set hold key…** — capture a key or key combination.
-- **Model and microphone…** — choose a Vosk model directory and a PulseAudio/PipeWire microphone source.
-- **Tune Vosk responsiveness…** — optionally apply extra-responsive endpoint timing (trailing silence 0.25/0.25/0.3 s) to the current model's `conf/model.conf`, creating a timestamped backup first. This can split sentences more aggressively; leave the defaults unless latency is a problem.
-- **Install basic dictation config…** — install the bundled nerd-dictation user config at `~/.config/nerd-dictation/nerd-dictation.py` (backs up an existing file first).
+- **Settings…** — tabbed configuration window:
+  - **Model & microphone:** choose a Vosk model directory and a PulseAudio/PipeWire microphone source.
+  - **Vosk tuning:** edit the selected model's endpoint trailing-silence thresholds (rule 2/3/4), load stock defaults or the responsive preset (0.25/0.25/0.3 s), reload from disk, and apply with a timestamped backup of `conf/model.conf`. Changing values restarts the dictation engine.
+  - **Dictation config:** edit `~/.config/nerd-dictation/nerd-dictation.py`; Save validates Python syntax and the required `nerd_dictation_process(text)` function, backs up the old file, and reloads a running engine. You can also reload from disk or load the bundled basic template (saves on OK).
 - **Set begin command…** — command used to preload/start nerd-dictation. Keep `--suspend-on-start` for warm mode; without it the app falls back to direct begin/end mode.
 - **Set resume command…** — command used to resume the warm engine.
 - **Set end command…** — command used to suspend/end dictation.
@@ -268,9 +271,9 @@ The open-application checklist stores exact patterns for selected apps and adds 
 ### Basic nerd-dictation user config
 
 A ready-to-use nerd-dictation post-processing script is bundled at
-`nerd_dictation_tray/templates/nerd-dictation.py`. Install it to
-`~/.config/nerd-dictation/nerd-dictation.py` from the tray menu
-(**Install basic dictation config…**) or manually:
+`nerd_dictation_tray/templates/nerd-dictation.py`. Edit or install it through
+**Settings… → Dictation config** (use **Load bundled template** and **OK** to
+restore it), or manually:
 
 ```sh
 mkdir -p ~/.config/nerd-dictation
@@ -298,21 +301,25 @@ installed file freely to add your own replacements.
 ### Vosk responsiveness tuning
 
 Vosk's default trailing-silence rules can make final results feel delayed.
-The tray's optional **Tune Vosk responsiveness…** menu action replaces the
-endpoint timings in the selected model's `conf/model.conf` with more
-responsive values:
+Open **Settings… → Vosk tuning** to view and edit the selected model's
+endpoint timings:
 
 ```ini
---endpoint.rule2.min-trailing-silence=0.25
---endpoint.rule3.min-trailing-silence=0.25
---endpoint.rule4.min-trailing-silence=0.3
+--endpoint.rule2.min-trailing-silence=0.5
+--endpoint.rule3.min-trailing-silence=1.0
+--endpoint.rule4.min-trailing-silence=2.0
 ```
 
-The original file is backed up as `model.conf.bak-YYYYMMDD-HHMMSS` first.
+The tab provides **Stock defaults** (0.50 / 1.00 / 2.00 s) and **Responsive
+preset** (0.25 / 0.25 / 0.30 s) buttons, plus **Reload** to reread the file.
+On **OK**, changes are written to the selected model's `conf/model.conf`
+after creating a timestamped backup (`model.conf.bak-YYYYMMDD-HHMMSS`) and
+the dictation engine is restarted.
+
 **Accuracy tradeoff:** aggressive endpointing can cut sentences at short
 pauses and reduce recognition context, so leave the model defaults unless
-latency is a real problem. Restore the backup and restart dictation to reset.
-The dictation engine is restarted automatically after tuning.
+latency is a real problem. Restore a backup or choose **Stock defaults** and
+apply to reset.
 
 The tray also waits until the warm engine has drained buffered audio and
 finished any progressive typing before suspending it. This prevents trailing
@@ -321,7 +328,7 @@ nerd-dictation while it is still typing.
 
 ### Model selection
 
-The **Model and microphone…** dialog lists Vosk models found in
+The **Settings… → Model & microphone** tab lists Vosk models found in
 `~/.config/nerd-dictation/model`, `~/.config/vosk-models/`, and
 `/usr/share/vosk-models/`. Current English Vosk models from the
 [Vosk model list](https://alphacephei.com/vosk/models):
@@ -363,8 +370,8 @@ cp contrib/nerd-dictation-tray.desktop ~/.config/autostart/
   see available sources, then `nerd-dictation-tray --test-mic 5` to record a
   short WAV and check peak/RMS levels. Play it with
   `paplay /tmp/nerd-dictation-tray-mic-test.wav`. If the level is very low,
-  check mute/input volume or pick a different source in **Model and
-  microphone…**.
+  check mute/input volume or pick a different source in **Settings… →
+  Model & microphone**.
 - **No text while a game/fullscreen app is active:** auto-pause is probably
   working. Disable **Auto-pause fullscreen windows** or review the patterns
   in **Edit auto-pause patterns…**.
@@ -372,9 +379,10 @@ cp contrib/nerd-dictation-tray.desktop ~/.config/autostart/
   passively but still reaches the focused app. Choose a less common key
   such as `F9`, `Pause`, or `<Shift>F1` in **Set hold key…**.
 - **Wayland:** not supported; use an X11/Xorg session.
-- **Results feel slow or sentences split too often:** try **Tune Vosk
-  responsiveness…** (restore the `model.conf.bak-*` backup to undo), or try
-  the smaller/faster model if startup is slow.
+- **Results feel slow or sentences split too often:** open **Settings… →
+  Vosk tuning** to review the trailing-silence values (use **Stock defaults**
+  to undo aggressive tuning), or try the smaller/faster model if startup is
+  slow.
 - **Custom start command issues:** **Reset to recommended settings** in the
   tray menu restores the built-in commands. Keep `--suspend-on-start` for
   warm-engine mode.
