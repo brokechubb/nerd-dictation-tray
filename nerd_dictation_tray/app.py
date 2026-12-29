@@ -73,7 +73,7 @@ from PyQt6.QtWidgets import (
 try:
     from . import __version__
 except ImportError:  # Allow running app.py directly from a checkout.
-    __version__ = "0.2.1"
+    __version__ = "0.2.2"
 
 APP_NAME = "nerd-dictation-tray"
 logger = logging.getLogger(APP_NAME)
@@ -159,6 +159,80 @@ VOSK_ENDPOINT_TUNING = (
     ("--endpoint.rule3.min-trailing-silence", "0.25"),
     ("--endpoint.rule4.min-trailing-silence", "0.3"),
 )
+
+# Before suspending the warm engine, let it finish processing recorded audio
+# and typing any pending result. Sending SIGUSR1 while nerd-dictation is in the
+# middle of progressive xdotool typing can re-enter its result handler and
+# duplicate text; sending it immediately can also drop audio still queued by
+# the engine. Waiting for a short idle period avoids both problems.
+WARM_IDLE_SETTLE_SECONDS = 0.2
+WARM_DRAIN_TIMEOUT_SECONDS = 15.0
+_AUDIO_CAPTURE_COMMS = {"parec", "sox", "pw-cat"}
+
+
+def _proc_state_letter(pid):
+    try:
+        text = Path(f"/proc/{pid}/stat").read_text(errors="replace")
+    except OSError:
+        return ""
+    end = text.rfind(") ")
+    if end == -1:
+        return ""
+    fields = text[end + 2:].split()
+    return fields[0][:1] if fields else ""
+
+
+def _proc_comm(pid):
+    try:
+        return Path(f"/proc/{pid}/comm").read_text(errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def _proc_children(pid):
+    try:
+        text = Path(f"/proc/{pid}/task/{pid}/children").read_text()
+        return [int(item) for item in text.split() if item.isdigit()]
+    except OSError:
+        pass
+    children = []
+    try:
+        entries = list(Path("/proc").iterdir())
+    except OSError:
+        return children
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            status = (entry / "status").read_text(errors="replace")
+        except OSError:
+            continue
+        for line in status.splitlines():
+            if line.startswith("PPid:"):
+                try:
+                    if int(line.split(":", 1)[1].strip()) == pid:
+                        children.append(int(entry.name))
+                except ValueError:
+                    pass
+                break
+    return children
+
+
+def process_ready_for_warm_suspend(pid):
+    """Return True when a nerd-dictation engine is idle and safe to suspend."""
+    if pid <= 0:
+        return False
+    if _proc_state_letter(pid) != "S":
+        return False
+    for child in _proc_children(pid):
+        if _proc_state_letter(child) == "Z":
+            continue
+        comm = _proc_comm(child)
+        if not comm:
+            continue
+        if comm not in _AUDIO_CAPTURE_COMMS:
+            return False
+    return True
 
 
 def tune_vosk_model_config(model_dir):
@@ -1821,10 +1895,11 @@ class TrayApp(QApplication):
         self._warm_cmd_proc = None
         self._warm_target = False
         self._warm_applied = False
-        self._warm_phase = "idle"  # idle / starting / stopping
+        self._warm_phase = "idle"  # idle / starting / draining / stopping
         self._warm_phase_started_at = 0.0
         self._warm_settle_until = 0.0
         self._warm_started_seen = False
+        self._warm_idle_since = 0.0
         self._warm_phase_timer = QTimer(self)
         self._warm_phase_timer.setInterval(20)
         self._warm_phase_timer.timeout.connect(self._advance_warm_phase)
@@ -2611,21 +2686,30 @@ class TrayApp(QApplication):
         if self._warm_target == self._warm_applied:
             return
         want_resume = self._warm_target
-        self._warm_phase = "starting" if want_resume else "stopping"
-        self._warm_phase_started_at = time.monotonic()
         self._warm_settle_until = 0.0
         self._warm_started_seen = False
+        self._warm_idle_since = 0.0
+        if not want_resume:
+            # Let nerd-dictation drain buffered audio and finish typing before
+            # sending SIGUSR1; see WARM_IDLE_SETTLE_SECONDS.
+            self._warm_phase = "draining"
+            self._warm_phase_started_at = time.monotonic()
+            self._warm_phase_timer.start()
+            return
+        self._warm_phase = "starting"
+        self._warm_phase_started_at = time.monotonic()
         self._warm_phase_timer.start()
+        self._run_warm_resume_command()
 
-        action = "resume" if want_resume else "suspend"
+    def _run_warm_resume_command(self):
+        action = "resume"
         if self._use_direct_signals(action):
-            sig = signal.SIGCONT if want_resume else signal.SIGUSR1
-            if not self._send_daemon_signal(sig):
+            if not self._send_daemon_signal(signal.SIGCONT):
                 self._fail_warm_phase(f"Could not signal the dictation engine ({action}).")
                 return
             return
 
-        cmd = (self.state.resume_cmd if want_resume else self.state.end_cmd).strip()
+        cmd = self.state.resume_cmd.strip()
         if not cmd:
             self._fail_warm_phase(f"Dictation {action} command is empty.")
             return
@@ -2634,10 +2718,38 @@ class TrayApp(QApplication):
         proc.setStandardErrorFile(os.devnull)
         self._warm_cmd_proc = proc
         proc.finished.connect(
-            lambda code, status, p=proc, w=want_resume: self._on_warm_command_finished(p, w, code)
+            lambda code, status, p=proc, w=True: self._on_warm_command_finished(p, w, code)
         )
         proc.errorOccurred.connect(
-            lambda err, p=proc, w=want_resume: self._on_warm_command_error(p, w, err)
+            lambda err, p=proc, w=True: self._on_warm_command_error(p, w, err)
+        )
+        proc.start("/bin/sh", ["-c", cmd])
+
+    def _begin_warm_suspend(self):
+        self._warm_phase = "stopping"
+        self._warm_phase_started_at = time.monotonic()
+        self._warm_idle_since = 0.0
+        self._warm_phase_timer.start()
+        action = "suspend"
+        if self._use_direct_signals(action):
+            if not self._send_daemon_signal(signal.SIGUSR1):
+                self._fail_warm_phase(f"Could not signal the dictation engine ({action}).")
+                return
+            return
+
+        cmd = self.state.end_cmd.strip()
+        if not cmd:
+            self._fail_warm_phase(f"Dictation {action} command is empty.")
+            return
+        proc = QProcess(self)
+        proc.setStandardOutputFile(os.devnull)
+        proc.setStandardErrorFile(os.devnull)
+        self._warm_cmd_proc = proc
+        proc.finished.connect(
+            lambda code, status, p=proc, w=False: self._on_warm_command_finished(p, w, code)
+        )
+        proc.errorOccurred.connect(
+            lambda err, p=proc, w=False: self._on_warm_command_error(p, w, err)
         )
         proc.start("/bin/sh", ["-c", cmd])
 
@@ -2668,6 +2780,29 @@ class TrayApp(QApplication):
                     self._update_ui()
             elif now - self._warm_phase_started_at > 5.0:
                 self._fail_warm_phase("Dictation engine did not resume in time.")
+        elif self._warm_phase == "draining":
+            if self._warm_target:
+                # Key pressed again before the engine was suspended.
+                self._warm_phase = "idle"
+                self._warm_phase_timer.stop()
+                self._warm_idle_since = 0.0
+                self._pump_warm_actions()
+                self._update_ui()
+                return
+            if process_ready_for_warm_suspend(self._daemon_pid()):
+                if self._warm_idle_since == 0.0:
+                    self._warm_idle_since = now
+                if now - self._warm_idle_since >= WARM_IDLE_SETTLE_SECONDS:
+                    self._begin_warm_suspend()
+            else:
+                self._warm_idle_since = 0.0
+            if self._warm_phase == "draining" and (
+                now - self._warm_phase_started_at > WARM_DRAIN_TIMEOUT_SECONDS
+            ):
+                logger.warning(
+                    "Dictation engine did not become idle; suspending anyway"
+                )
+                self._begin_warm_suspend()
         elif self._warm_phase == "stopping":
             # SIGSTOP is only reached after nerd-dictation has finished processing
             # and typing the final result, so waiting for T avoids resume races.

@@ -169,7 +169,7 @@ The hotkey is monitored passively via XInput2 raw events, so the key event still
 - **Edit auto-pause patterns…** — advanced regex pattern editor; prefix a line with `!` to exclude an app.
 - **Set hold key…** — capture a key or key combination.
 - **Model and microphone…** — choose a Vosk model directory and a PulseAudio/PipeWire microphone source.
-- **Tune Vosk responsiveness…** — apply extra-responsive endpoint timing (trailing silence 0.25/0.25/0.3 s) to the current model's `conf/model.conf`, creating a timestamped backup first.
+- **Tune Vosk responsiveness…** — optionally apply extra-responsive endpoint timing (trailing silence 0.25/0.25/0.3 s) to the current model's `conf/model.conf`, creating a timestamped backup first. This can split sentences more aggressively; leave the defaults unless latency is a problem.
 - **Install basic dictation config…** — install the bundled nerd-dictation user config at `~/.config/nerd-dictation/nerd-dictation.py` (backs up an existing file first).
 - **Set begin command…** — command used to preload/start nerd-dictation. Keep `--suspend-on-start` for warm mode; without it the app falls back to direct begin/end mode.
 - **Set resume command…** — command used to resume the warm engine.
@@ -298,8 +298,9 @@ installed file freely to add your own replacements.
 ### Vosk responsiveness tuning
 
 Vosk's default trailing-silence rules can make final results feel delayed.
-The tray's **Tune Vosk responsiveness…** menu action replaces the endpoint
-timings in the selected model's `conf/model.conf` with more responsive values:
+The tray's optional **Tune Vosk responsiveness…** menu action replaces the
+endpoint timings in the selected model's `conf/model.conf` with more
+responsive values:
 
 ```ini
 --endpoint.rule2.min-trailing-silence=0.25
@@ -308,9 +309,15 @@ timings in the selected model's `conf/model.conf` with more responsive values:
 ```
 
 The original file is backed up as `model.conf.bak-YYYYMMDD-HHMMSS` first.
-This may split sentences more aggressively; restore the backup and restart
-dictation to reset. The dictation engine is restarted automatically after
-tuning.
+**Accuracy tradeoff:** aggressive endpointing can cut sentences at short
+pauses and reduce recognition context, so leave the model defaults unless
+latency is a real problem. Restore the backup and restart dictation to reset.
+The dictation engine is restarted automatically after tuning.
+
+The tray also waits until the warm engine has drained buffered audio and
+finished any progressive typing before suspending it. This prevents trailing
+words being dropped and avoids duplicate output from interrupting
+nerd-dictation while it is still typing.
 
 ### Model selection
 
