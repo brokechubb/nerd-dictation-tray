@@ -175,8 +175,6 @@ Configuration is stored at:
 ~/.config/nerd-dictation-tray/config.json
 ```
 
-A config from the older `dictation-tray` name is migrated automatically.
-
 Example:
 
 ```json

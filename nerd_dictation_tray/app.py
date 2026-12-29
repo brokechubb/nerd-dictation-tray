@@ -49,11 +49,7 @@ from PyQt6.QtWidgets import (
 APP_NAME = "nerd-dictation-tray"
 _CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")
 CONFIG_PATH = Path(_CONFIG_HOME) / APP_NAME / "config.json"
-LEGACY_CONFIG_PATH = Path(_CONFIG_HOME) / "dictation-tray" / "config.json"
 NERD_DICTATION_CONFIG_DIR = Path(_CONFIG_HOME) / "nerd-dictation"
-
-LEGACY_DEFAULT_BEGIN_CMD = "nerd-dictation begin"
-LEGACY_DEFAULT_END_CMD = "nerd-dictation end"
 
 
 # ---------------------------------------------------------------------------
@@ -1338,13 +1334,8 @@ def load_config():
         key: (list(value) if isinstance(value, list) else value)
         for key, value in DEFAULT_CONFIG.items()
     }
-    config_path = CONFIG_PATH
-    migrated = False
-    if not config_path.exists() and LEGACY_CONFIG_PATH.exists():
-        config_path = LEGACY_CONFIG_PATH
-        migrated = True
     try:
-        raw = json.loads(config_path.read_text())
+        raw = json.loads(CONFIG_PATH.read_text())
     except FileNotFoundError:
         return config
     except (OSError, ValueError):
@@ -1365,30 +1356,6 @@ def load_config():
                 ]
         elif isinstance(value, str):
             config[key] = value
-
-    # Migrate configs saved before warm suspend/resume mode.
-    if "resume_cmd" not in raw:
-        saved_begin = raw.get("begin_cmd")
-        saved_end = raw.get("end_cmd")
-        begin_is_legacy = (
-            saved_begin is None
-            or (isinstance(saved_begin, str) and saved_begin.strip() == LEGACY_DEFAULT_BEGIN_CMD)
-        )
-        end_is_legacy = (
-            saved_end is None
-            or (isinstance(saved_end, str) and saved_end.strip() == LEGACY_DEFAULT_END_CMD)
-        )
-        if begin_is_legacy and end_is_legacy:
-            config["begin_cmd"] = recommended_begin_cmd()
-            config["resume_cmd"] = DEFAULT_CONFIG["resume_cmd"]
-            config["end_cmd"] = DEFAULT_CONFIG["end_cmd"]
-        elif not isinstance(saved_end, str):
-            config["end_cmd"] = nerd_dictation_command("end")
-    if migrated:
-        try:
-            save_config(config)
-        except OSError:
-            pass
     return config
 
 
