@@ -4,6 +4,53 @@ An X11 system-tray launcher for [nerd-dictation](https://github.com/ideasman42/n
 
 Hold a global hotkey to dictate, release it to finish. The tray keeps the accurate Vosk model warm in memory so dictation starts immediately instead of reloading the model on every key press.
 
+## About nerd-dictation
+
+[nerd-dictation](https://github.com/ideasman42/nerd-dictation) is an offline
+speech-to-text utility for desktop Linux by Campbell Barton
+([ideasman42](https://github.com/ideasman42)). It is a standalone Python
+script that uses the [VOSK-API](https://github.com/alphacep/vosk-api) for
+speech recognition and exposes `begin`/`end` commands for triggering
+dictation.
+
+- Upstream GitHub repository:
+  <https://github.com/ideasman42/nerd-dictation>
+- VOSK speech recognition API:
+  <https://github.com/alphacep/vosk-api>
+- Available VOSK models:
+  <https://alphacephei.com/vosk/models>
+
+`nerd-dictation-tray` is an independent companion front-end; it does not
+include nerd-dictation itself. You need to install nerd-dictation separately
+and make it available in `PATH` (or at `~/bin/nerd-dictation`).
+
+### Installing nerd-dictation
+
+See the upstream README for current instructions. A typical setup:
+
+```sh
+# Install VOSK for Python and fetch nerd-dictation
+python3 -m pip install --user vosk
+git clone https://github.com/ideasman42/nerd-dictation.git
+cd nerd-dictation
+
+# Download and unpack a VOSK model (start with small for testing,
+# or use the larger accurate model for better dictation)
+wget https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip
+unzip vosk-model-small-en-us-0.15.zip
+mkdir -p ~/.config/nerd-dictation
+mv vosk-model-small-en-us-0.15 ~/.config/nerd-dictation/model
+
+# Make the script available in PATH (example)
+ln -s "$PWD/nerd-dictation" ~/.local/bin/nerd-dictation
+```
+
+nerd-dictation reads its default model from
+`~/.config/nerd-dictation/model` and its optional user configuration from
+`~/.config/nerd-dictation/nerd-dictation.py`. This tray app detects the best
+available model directory and launches nerd-dictation in warm suspended mode
+(`--suspend-on-start`), then resumes/suspends it with the hold key.
+
 ## Features
 
 - **Hold-to-talk hotkey:** press and hold to record, release to finish.
