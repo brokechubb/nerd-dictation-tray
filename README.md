@@ -1,8 +1,11 @@
 # nerd-dictation-tray
 
-An X11 system-tray launcher for [nerd-dictation](https://github.com/ideasman42/nerd-dictation) with hold-to-talk dictation.
+A Linux X11 system-tray app for [nerd-dictation](https://github.com/ideasman42/nerd-dictation) that provides **hold-to-talk (push-to-talk) offline speech-to-text and voice typing** on Linux desktops.
 
-Hold a global hotkey to dictate, release it to finish. The tray keeps the accurate Vosk model warm in memory so dictation starts immediately instead of reloading the model on every key press.
+Hold a global hotkey to dictate, release it to finish. The tray keeps the accurate Vosk speech-recognition model warm in memory so dictation starts immediately instead of reloading the model on every key press.
+
+- Project repository:
+  <https://github.com/brokechubb/nerd-dictation-tray>
 
 ## About nerd-dictation
 
