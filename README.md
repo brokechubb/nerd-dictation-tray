@@ -1,6 +1,6 @@
 # nerd-dictation-tray
 
-A Linux X11 system-tray app for [nerd-dictation](https://github.com/ideasman42/nerd-dictation) that provides **hold-to-talk (push-to-talk) offline speech-to-text and voice typing** on Linux desktops.
+A Linux X11 system-tray app for [nerd-dictation](https://github.com/ideasman42/nerd-dictation) that provides **hold-to-talk (push-to-talk) offline speech-to-text and voice typing**, warm model loading, and auto-pause for fullscreen windows, games, etc.
 
 Hold a global hotkey to dictate, release it to finish. The tray keeps the accurate Vosk speech-recognition model warm in memory so dictation starts immediately instead of reloading the model on every key press.
 
@@ -66,10 +66,10 @@ available model directory and launches nerd-dictation in warm suspended mode
   - red waveform while recording
   - muted pause icon when disabled or auto-paused
 - **Tray enable/disable:** manually enable or disable dictation from the right-click menu.
-- **Auto-pause:** automatically disable dictation while configured apps or fullscreen windows are active.
+- **Auto-pause:** automatically disable dictation for fullscreen windows, games, etc.
   - Choose auto-pause apps from a checklist of currently open application windows.
   - Advanced case-insensitive regex patterns and `!` exclusions are supported.
-  - Sensible defaults for Wine/Proton, WoW, Battle.net, Steam games, and gamescope.
+  - Defaults detect Steam/Proton/Wine game processes, Steam Linux Runtime (`pressure-vessel`), and `gamescope`.
 - **Status window:** Markdown-formatted status with color-coded state, engine info, and commands.
 - **Configurable commands:** customize the start, resume, and end/suspend commands.
 - **No external icon assets:** icons are rendered in code at multiple sizes.
@@ -187,9 +187,9 @@ Example:
   "auto_pause": true,
   "auto_pause_fullscreen": true,
   "auto_pause_apps": [
-    "(?<![a-z0-9_.])(?:wine(?:64)?(?:-preloader)?|wineserver)(?![a-z0-9_.])",
-    "(?<![a-z0-9_.])(?:proton(?:[-_][a-z0-9.]+)?|pressure-vessel|gamescope|steam_app_\\d+)(?![a-z0-9_.])",
-    "(?<![a-z0-9_.])(?:wow(?:\\.exe|classic|t)?|world[ _-]?of[ _-]?warcraft|battle\\.?net(?:\\.exe)?)(?![a-z0-9_.])"
+    "^wine(?:64)?(?:-preloader)?$|[/\\\\]wine(?:64)?(?:-preloader)?(?=$|[/\\\\\\s\"'])|^wineserver$",
+    "^proton(?:[-_][a-z0-9.]+)?$|[/\\\\]proton(?:[-_][a-z0-9.]+)?(?=$|[/\\\\\\s\"'])",
+    "pressure-vessel|gamescope|steam_app_\\d+"
   ],
   "begin_cmd": "nerd-dictation begin --suspend-on-start --verbose 1 --sample-rate 16000 --idle-time 0.05 --full-sentence --vosk-model-dir ~/.config/nerd-dictation/model",
   "resume_cmd": "nerd-dictation resume",

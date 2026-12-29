@@ -9,8 +9,8 @@
 # Hold the key    ->  nerd-dictation resume   (warm model kept loaded)
 # Release the key ->  nerd-dictation suspend
 # Custom commands without --suspend-on-start fall back to direct begin/end.
-# Dictation can be disabled from the tray and auto-pauses for games,
-# Wine/Proton apps and fullscreen windows.
+# Dictation can be disabled from the tray and auto-pauses for fullscreen
+# windows, games, etc.
 #
 # Depends on: PyQt6, libXi, libX11 (standard on X11 systems)
 # No external icon file needed — a small icon is generated in code.
@@ -189,9 +189,10 @@ def recommended_begin_cmd():
 
 
 DEFAULT_AUTO_PAUSE_APPS = [
-    r"(?<![a-z0-9_.])(?:wine(?:64)?(?:-preloader)?|wineserver)(?![a-z0-9_.])",
-    r"(?<![a-z0-9_.])(?:proton(?:[-_][a-z0-9.]+)?|pressure-vessel|gamescope|steam_app_\d+)(?![a-z0-9_.])",
-    r"(?<![a-z0-9_.])(?:wow(?:\.exe|classic|t)?|world[ _-]?of[ _-]?warcraft|battle\.?net(?:\.exe)?)(?![a-z0-9_.])",
+    # Wine/Proton process names or executable paths used by Steam/Proton games.
+    r"^wine(?:64)?(?:-preloader)?$|[/\\]wine(?:64)?(?:-preloader)?(?=$|[/\\\s\"'])|^wineserver$",
+    r"^proton(?:[-_][a-z0-9.]+)?$|[/\\]proton(?:[-_][a-z0-9.]+)?(?=$|[/\\\s\"'])",
+    r"pressure-vessel|gamescope|steam_app_\d+",
 ]
 
 DEFAULT_CONFIG = {
