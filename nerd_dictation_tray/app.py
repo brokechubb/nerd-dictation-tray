@@ -21,6 +21,7 @@ import ctypes.util
 import html
 import json
 import logging
+import math
 import os
 import re
 import shlex
@@ -32,6 +33,8 @@ import sys
 import tempfile
 import threading
 import time
+import wave
+from array import array
 from pathlib import Path
 
 from PyQt6.QtCore import (
@@ -70,7 +73,7 @@ from PyQt6.QtWidgets import (
 try:
     from . import __version__
 except ImportError:  # Allow running app.py directly from a checkout.
-    __version__ = "0.2.0"
+    __version__ = "0.2.1"
 
 APP_NAME = "nerd-dictation-tray"
 logger = logging.getLogger(APP_NAME)
@@ -151,6 +154,43 @@ def detect_model_sample_rate(model_dir):
     return 16000
 
 
+VOSK_ENDPOINT_TUNING = (
+    ("--endpoint.rule2.min-trailing-silence", "0.25"),
+    ("--endpoint.rule3.min-trailing-silence", "0.25"),
+    ("--endpoint.rule4.min-trailing-silence", "0.3"),
+)
+
+
+def tune_vosk_model_config(model_dir):
+    """Apply extra-responsive endpoint settings to a Vosk model.conf.
+
+    Returns the path to the backup copy.
+    """
+    model_path = Path(model_dir).expanduser()
+    conf_path = model_path / "conf" / "model.conf"
+    if not conf_path.is_file():
+        raise FileNotFoundError(conf_path)
+    original = conf_path.read_text(encoding="utf-8")
+    backup = conf_path.with_name(
+        conf_path.name + time.strftime(".bak-%Y%m%d-%H%M%S")
+    )
+    backup.write_text(original, encoding="utf-8")
+    text = original
+    for key, value in VOSK_ENDPOINT_TUNING:
+        replacement = f"{key}={value}"
+        pattern = re.compile(
+            r"^\s*" + re.escape(key) + r"\s*=.*$", re.MULTILINE
+        )
+        if pattern.search(text):
+            text = pattern.sub(lambda _m, v=replacement: v, text, count=1)
+        else:
+            if text and not text.endswith("\n"):
+                text += "\n"
+            text += replacement + "\n"
+    conf_path.write_text(text, encoding="utf-8")
+    return backup
+
+
 def basic_user_config_template():
     template_path = Path(__file__).resolve().parent / "templates" / "nerd-dictation.py"
     return template_path.read_text(encoding="utf-8")
@@ -226,6 +266,119 @@ def list_audio_sources():
         description = desc_match.group(1).strip() if desc_match else name
         sources.append((name, description))
     return sources
+
+
+def _configured_microphone():
+    config = load_config()
+    return get_command_option(config.get("begin_cmd", ""), "--pulse-device-name")
+
+
+def format_audio_sources():
+    """Format available audio sources for --list-mics."""
+    sources = list_audio_sources()
+    current = _configured_microphone()
+    lines = ["Available audio sources:"]
+    if not sources:
+        lines.append(
+            "  (no sources found — is PulseAudio/PipeWire running?)"
+        )
+        return "\n".join(lines)
+    if current:
+        lines.append("  @DEFAULT_SOURCE@ — system default")
+    else:
+        lines.append("* @DEFAULT_SOURCE@ — system default (configured)")
+    for name, description in sources:
+        marker = "*" if name == current else " "
+        lines.append(f"{marker} {name} — {description}")
+    return "\n".join(lines)
+
+
+def _wav_levels(path):
+    """Return (seconds, peak_fraction, rms_fraction) for a PCM WAV file."""
+    with wave.open(str(path), "rb") as wav:
+        channels = wav.getnchannels()
+        rate = wav.getframerate()
+        frames = wav.getnframes()
+        raw = wav.readframes(frames)
+    if not raw:
+        raise ValueError("audio file is empty")
+    samples = array("h")
+    samples.frombytes(raw)
+    if sys.byteorder != "little":
+        samples.byteswap()
+    if not samples:
+        raise ValueError("audio file has no samples")
+    peak = max(abs(sample) for sample in samples) / 32768.0
+    rms = math.sqrt(sum(sample * sample for sample in samples) / len(samples)) / 32768.0
+    seconds = frames / float(rate) if rate else 0.0
+    return seconds, peak, rms
+
+
+def run_audio_test(seconds=3.0):
+    """Record a short WAV from the configured source for diagnostics."""
+    try:
+        seconds = max(0.5, min(float(seconds), 30.0))
+    except (TypeError, ValueError):
+        seconds = 3.0
+    microphone = _configured_microphone()
+    output = Path(tempfile.gettempdir()) / f"{APP_NAME}-mic-test.wav"
+    cmd = [
+        "parec",
+        "--record",
+        "--raw",
+        "--rate=16000",
+        "--channels=1",
+        "--format=s16ne",
+        "--latency-msec=10",
+    ]
+    if microphone:
+        cmd.append(f"--device={microphone}")
+    try:
+        result = subprocess.run(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=seconds
+        )
+        raw = result.stdout
+        stderr = result.stderr.decode("utf-8", "replace")
+    except subprocess.TimeoutExpired as e:
+        raw = e.stdout or b""
+        stderr = ""
+        if isinstance(e.stderr, bytes):
+            stderr = e.stderr.decode("utf-8", "replace")
+        elif e.stderr:
+            stderr = str(e.stderr)
+    except OSError as e:
+        print(f"{APP_NAME}: could not start parec: {e}", file=sys.stderr)
+        return 1
+    if not raw:
+        detail = stderr.strip()
+        print(
+            f"{APP_NAME}: audio test failed"
+            + (f": {detail}" if detail else " (no audio data recorded)"),
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        with wave.open(str(output), "wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(16000)
+            wav.writeframes(raw[: len(raw) - len(raw) % 2])
+        duration, peak, rms = _wav_levels(output)
+    except (OSError, EOFError, ValueError, wave.Error) as e:
+        print(f"{APP_NAME}: could not read recorded audio: {e}", file=sys.stderr)
+        return 1
+    source = microphone or "system default source"
+    print(f"Recorded {duration:.1f}s from {source} -> {output}")
+    print(f"Peak: {peak * 100:.1f}%  RMS: {rms * 100:.1f}%")
+    if peak < 0.01 or rms < 0.001:
+        print(
+            "No meaningful signal detected. Check that the microphone is not "
+            "muted, the right source is selected, and input volume is up."
+        )
+    else:
+        print("Audio signal detected. If dictation still fails, check nerd-dictation logs.")
+    print(f"Play back with: paplay {shlex.quote(str(output))}")
+    return 0
 
 
 def _option_pattern(option):
@@ -1714,6 +1867,9 @@ class TrayApp(QApplication):
         self.menu.addSeparator()
         self.menu.addAction("Set hold key…").triggered.connect(self._choose_hold_key)
         self.menu.addAction("Model and microphone…").triggered.connect(self._choose_model_microphone)
+        self.menu.addAction("Tune Vosk responsiveness…").triggered.connect(
+            self._tune_vosk_responsiveness
+        )
         self.menu.addAction("Install basic dictation config…").triggered.connect(
             self._install_basic_dictation_config
         )
@@ -3077,6 +3233,44 @@ class TrayApp(QApplication):
         if chosen:
             combo.setEditText(chosen)
 
+    def _tune_vosk_responsiveness(self):
+        model_dir = get_command_option(self.state.begin_cmd, "--vosk-model-dir")
+        if not model_dir:
+            detected = detect_model_dir()
+            model_dir = str(detected) if detected else ""
+        if not model_dir:
+            self._show_message("No Vosk model directory found.")
+            return
+        conf_path = Path(model_dir).expanduser() / "conf" / "model.conf"
+        if not conf_path.is_file():
+            self._show_message(f"Model configuration not found:\n{conf_path}")
+            return
+        reply = QMessageBox.question(
+            None,
+            "Tune Vosk responsiveness",
+            "Apply extra-responsive Vosk endpoint timing to:\n"
+            f"{conf_path}\n\n"
+            "This lowers Vosk's trailing-silence thresholds so phrases finish "
+            "sooner (it may split sentences more aggressively).\n\n"
+            "A backup will be created first and the dictation engine will be "
+            "restarted.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            backup = tune_vosk_model_config(model_dir)
+        except OSError as e:
+            self._show_message(f"Could not tune model configuration:\n{e}")
+            return
+        logger.info("Tuned Vosk model config %s (backup: %s)", conf_path, backup)
+        self._stop_engine()
+        self._refresh_activation()
+        self._show_message(
+            f"Vosk responsiveness tuned.\nBackup: {backup}", 3000
+        )
+
     def _install_basic_dictation_config(self):
         target = NERD_DICTATION_CONFIG_DIR / "nerd-dictation.py"
         try:
@@ -3308,6 +3502,19 @@ def build_arg_parser():
         action="store_true",
         help="Ask the running instance to exit",
     )
+    commands.add_argument(
+        "--list-mics",
+        action="store_true",
+        help="List available PulseAudio/PipeWire audio sources and exit",
+    )
+    commands.add_argument(
+        "--test-mic",
+        nargs="?",
+        type=float,
+        const=3.0,
+        metavar="SECONDS",
+        help="Record a short WAV from the configured microphone to diagnose audio input (default: 3 seconds)",
+    )
     return parser
 
 
@@ -3362,6 +3569,11 @@ def main():
         level=getattr(logging, args.log_level),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    if args.list_mics:
+        print(format_audio_sources())
+        sys.exit(0)
+    if args.test_mic is not None:
+        sys.exit(run_audio_test(args.test_mic))
     command = _cli_command_from_args(args)
     if command is not None:
         response = send_ipc_command(command)

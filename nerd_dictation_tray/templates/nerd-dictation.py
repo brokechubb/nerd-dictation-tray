@@ -57,13 +57,19 @@ REPLACEMENTS = {
     "double quote": '"',
     "single quote": "'",
     "apostrophe": "'",
-    # Basic control keys (xdotool / X11)
-    "enter": "\r",
+    # Basic control keys (xdotool / X11).
+    # Multi-word phrases are required for common words so ordinary prose
+    # such as "enter the house", "new tab", or "outer space" is not altered.
+    "press enter": "\r",
+    "enter key": "\r",
     "new line": "\r",
     "newline": "\r",
-    "tab": "\t",
-    "backspace": "\x08",
-    "space": " ",
+    "press tab": "\t",
+    "tab key": "\t",
+    "press backspace": "\x08",
+    "backspace key": "\x08",
+    "press space": " ",
+    "space bar": " ",
 }
 
 # Common capitalization/acronym fixes.

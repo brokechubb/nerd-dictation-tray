@@ -13,6 +13,8 @@ from nerd_dictation_tray import app
         (["--toggle"], "toggle"),
         (["--status"], "status"),
         (["--exit"], "exit"),
+        (["--list-mics"], None),
+        (["--test-mic"], None),
         ([], None),
     ],
 )
@@ -26,6 +28,18 @@ def test_cli_rejects_multiple_commands():
     parser = app.build_arg_parser()
     with pytest.raises(SystemExit):
         parser.parse_args(["--begin", "--end"])
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--list-mics", "--status"])
+
+
+def test_cli_audio_diagnostics_arguments():
+    parser = app.build_arg_parser()
+    args = parser.parse_args(["--list-mics"])
+    assert args.list_mics is True
+    args = parser.parse_args(["--test-mic"])
+    assert args.test_mic == 3.0
+    args = parser.parse_args(["--test-mic", "5"])
+    assert args.test_mic == 5.0
 
 
 def test_cli_version():

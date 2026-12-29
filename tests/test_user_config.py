@@ -24,7 +24,17 @@ def test_template_basic_punctuation_and_spacing():
 
 def test_template_control_keys_and_capitalization():
     process = load_template_module()["nerd_dictation_process"]
-    assert process("hello enter world") == "hello\rworld"
-    assert process("hello tab world") == "hello\tworld"
-    assert process("hello backspace") == "hello\x08"
+    assert process("hello press enter world") == "hello\rworld"
+    assert process("hello enter key world") == "hello\rworld"
+    assert process("hello press tab world") == "hello\tworld"
+    assert process("hello press backspace") == "hello\x08"
+    assert process("press space world") == " world"
     assert process("i use linux and the api") == "I use Linux and the API"
+
+
+def test_template_ordinary_words_do_not_trigger_control_keys():
+    process = load_template_module()["nerd_dictation_process"]
+    assert process("i have entered the building") == "I have entered the building"
+    assert process("when you get here enter the house") == "when you get here enter the house"
+    assert process("open a new tab in the browser") == "open a new tab in the browser"
+    assert process("outer space is big") == "outer space is big"

@@ -73,7 +73,9 @@ available model directory and launches nerd-dictation in warm suspended mode
   - App patterns are disabled by default; optional Steam/Proton/Wine example patterns are available in the pattern editor and below.
 - **Live status window:** Markdown-formatted status with color-coded state, version, engine info, and commands that updates while open.
 - **Model and microphone settings:** pick an installed Vosk model directory (or browse for one) and choose a PulseAudio/PipeWire source from a dropdown.
-- **Basic dictation config included:** bundle a ready-to-use nerd-dictation post-processing config for punctuation, symbols, Enter/Tab/Backspace, and common capitalization fixes; install it from the tray menu.
+- **Basic dictation config included:** bundle a ready-to-use nerd-dictation post-processing config for punctuation, symbols, phrase-based Enter/Tab/Backspace/Space, and common capitalization fixes; install it from the tray menu.
+- **Vosk responsiveness tuning:** optional tray action to apply extra-responsive Vosk endpoint settings (with a backup of `model.conf`).
+- **Audio diagnostics:** `--list-mics` lists PulseAudio/PipeWire sources and marks the configured microphone; `--test-mic [SECONDS]` records a short WAV and reports signal levels.
 - **CLI control:** send `--begin`, `--end`, `--toggle`, `--status`, `--exit`, etc. to the running tray via a local socket.
 - **Configurable commands:** customize the start, resume, and end/suspend commands.
 - **Logging and graceful shutdown:** configurable `--log-level`, clean handling of `SIGINT`/`SIGTERM`/`SIGHUP`.
@@ -167,6 +169,7 @@ The hotkey is monitored passively via XInput2 raw events, so the key event still
 - **Edit auto-pause patterns…** — advanced regex pattern editor; prefix a line with `!` to exclude an app.
 - **Set hold key…** — capture a key or key combination.
 - **Model and microphone…** — choose a Vosk model directory and a PulseAudio/PipeWire microphone source.
+- **Tune Vosk responsiveness…** — apply extra-responsive endpoint timing (trailing silence 0.25/0.25/0.3 s) to the current model's `conf/model.conf`, creating a timestamped backup first.
 - **Install basic dictation config…** — install the bundled nerd-dictation user config at `~/.config/nerd-dictation/nerd-dictation.py` (backs up an existing file first).
 - **Set begin command…** — command used to preload/start nerd-dictation. Keep `--suspend-on-start` for warm mode; without it the app falls back to direct begin/end mode.
 - **Set resume command…** — command used to resume the warm engine.
@@ -199,7 +202,15 @@ nerd-dictation-tray --help
 nerd-dictation-tray --log-level DEBUG
 ```
 
-The tray must already be running for command flags. Normal startup uses the single-instance lock; duplicate launches exit without starting a second tray.
+Audio diagnostics (work without a running tray):
+
+```sh
+nerd-dictation-tray --list-mics        # list sources; * marks configured/system default
+nerd-dictation-tray --test-mic         # record 3 seconds and report peak/RMS levels
+nerd-dictation-tray --test-mic 5       # record 5 seconds
+```
+
+The tray must already be running for control flags (`--begin`, `--end`, etc.). Normal startup uses the single-instance lock; duplicate launches exit without starting a second tray.
 
 ## Configuration
 
@@ -268,10 +279,57 @@ cp nerd_dictation_tray/templates/nerd-dictation.py \
 ```
 
 It handles spoken punctuation (`comma`, `period`, `question mark`, …),
-symbols (`slash`, `at sign`, `underscore`, brackets, quotes, …), Enter/Tab/
-Backspace, spacing cleanup, and common capitalization (`i` → `I`, `api` →
-`API`, `linux` → `Linux`). You can edit the installed file freely to add
-your own replacements.
+symbols (`slash`, `at sign`, `underscore`, brackets, quotes, …), spacing
+cleanup, and common capitalization (`i` → `I`, `api` → `API`, `linux` →
+`Linux`). Control keys use multi-word phrases so ordinary prose is left
+alone:
+
+| Spoken phrase | Effect |
+| --- | --- |
+| `press enter`, `enter key`, `new line` | Enter / newline |
+| `press tab`, `tab key` | Tab |
+| `press backspace`, `backspace key` | Backspace |
+| `press space`, `space bar` | Space |
+
+For example, “I have entered the building” and “enter the house” no longer
+trigger a newline; say “press enter” or “new line” instead. You can edit the
+installed file freely to add your own replacements.
+
+### Vosk responsiveness tuning
+
+Vosk's default trailing-silence rules can make final results feel delayed.
+The tray's **Tune Vosk responsiveness…** menu action replaces the endpoint
+timings in the selected model's `conf/model.conf` with more responsive values:
+
+```ini
+--endpoint.rule2.min-trailing-silence=0.25
+--endpoint.rule3.min-trailing-silence=0.25
+--endpoint.rule4.min-trailing-silence=0.3
+```
+
+The original file is backed up as `model.conf.bak-YYYYMMDD-HHMMSS` first.
+This may split sentences more aggressively; restore the backup and restart
+dictation to reset. The dictation engine is restarted automatically after
+tuning.
+
+### Model selection
+
+The **Model and microphone…** dialog lists Vosk models found in
+`~/.config/nerd-dictation/model`, `~/.config/vosk-models/`, and
+`/usr/share/vosk-models/`. Current English Vosk models from the
+[Vosk model list](https://alphacephei.com/vosk/models):
+
+| Model | Size | Reported WER (LibriSpeech / TED-LIUM) | Notes |
+| --- | --- | --- | --- |
+| `vosk-model-en-us-0.22` | 1.8 GB | 5.69 / 6.05 | Accurate general US English; good balanced default for dictation |
+| `vosk-model-en-us-0.42-gigaspeech` | 2.3 GB | 5.64 / 6.24 | Trained on GigaSpeech; good for podcast-like speech, slightly less accurate on TED/call-center audio |
+| `vosk-model-en-us-0.22-lgraph` | 128 MB | 7.82 / 8.20 | Dynamic graph; supports grammar/vocabulary restriction, lower accuracy and memory use |
+| `vosk-model-small-en-us-0.15` | 40 MB | 9.85 / 10.38 | Fast/low-memory model for quick startup or constrained systems |
+
+The large models can use several GB of RAM; choose the small model if
+startup time or memory is more important than accuracy. To test another
+model, unpack it into `~/.config/vosk-models/<model-name>` (or browse for
+its directory in the tray dialog). Restart or select the model to reload it.
 
 ### Python / Vosk environment
 
@@ -285,6 +343,50 @@ A desktop entry is provided in `contrib/nerd-dictation-tray.desktop`.
 mkdir -p ~/.config/autostart
 cp contrib/nerd-dictation-tray.desktop ~/.config/autostart/
 ```
+
+## Troubleshooting
+
+- **Status and logs:** open **Status** in the tray menu, or run
+  `nerd-dictation-tray --status`; start the tray with
+  `nerd-dictation-tray --log-level DEBUG` for detailed logs.
+- **Nothing is typed:** check the icon state (a blue loading waveform means
+  the model is still loading). Make sure the text field is focused and that
+  `nerd-dictation` and its Python `vosk` module are installed and working.
+- **Wrong or silent microphone:** run `nerd-dictation-tray --list-mics` to
+  see available sources, then `nerd-dictation-tray --test-mic 5` to record a
+  short WAV and check peak/RMS levels. Play it with
+  `paplay /tmp/nerd-dictation-tray-mic-test.wav`. If the level is very low,
+  check mute/input volume or pick a different source in **Model and
+  microphone…**.
+- **No text while a game/fullscreen app is active:** auto-pause is probably
+  working. Disable **Auto-pause fullscreen windows** or review the patterns
+  in **Edit auto-pause patterns…**.
+- **Hotkey triggers an application shortcut:** the hold key is monitored
+  passively but still reaches the focused app. Choose a less common key
+  such as `F9`, `Pause`, or `<Shift>F1` in **Set hold key…**.
+- **Wayland:** not supported; use an X11/Xorg session.
+- **Results feel slow or sentences split too often:** try **Tune Vosk
+  responsiveness…** (restore the `model.conf.bak-*` backup to undo), or try
+  the smaller/faster model if startup is slow.
+- **Custom start command issues:** **Reset to recommended settings** in the
+  tray menu restores the built-in commands. Keep `--suspend-on-start` for
+  warm-engine mode.
+
+## Related projects
+
+- [nerd-dictation](https://github.com/ideasman42/nerd-dictation) — the
+  offline Vosk-based dictation engine used by this tray.
+- [VOSK-API](https://github.com/alphacep/vosk-api) and
+  [Vosk models](https://alphacephei.com/vosk/models) — speech recognition
+  library and downloadable models.
+- [Elograf](https://github.com/papoteur-mga/elograf) — another desktop voice
+  dictation front-end.
+- [Numen](https://git.sr.ht/~geb/numen) — hands-free voice control for Linux
+  using phonetic syllables and spoken command phrases (inspiration for the
+  phrase-based command approach).
+
+These are independent projects with their own licenses; this project does
+not include their code.
 
 ## Development
 
